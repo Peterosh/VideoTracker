@@ -300,12 +300,21 @@ async function main() {
     assert.ok(recordKey, "started tracking should be written to storage.sync");
     assert.equal(stored[recordKey].position, 4.5);
     assert.equal(stored[recordKey].episodeLabel, "第 12 集");
+    const latestKeyBeforeCheck = Object.keys(stored).find((key) =>
+      key.startsWith("vt.latest.")
+    );
+    assert.ok(
+      latestKeyBeforeCheck,
+      "visiting the watch page should establish the latest episode"
+    );
+    assert.equal(stored[latestKeyBeforeCheck].episodeNumber, 13);
+    assert.equal(stored[latestKeyBeforeCheck].status, "ok");
 
     const latestCheck = await sendRuntime(extensionPage, {
       type: "VT_CHECK_LATEST_EPISODES"
     });
     assert.equal(latestCheck.ok, true);
-    assert.equal(latestCheck.updated, 1);
+    assert.equal(latestCheck.updated, 0);
     const latestStored = await worker.evaluate(
       () =>
         new Promise((resolve) => {
@@ -441,23 +450,15 @@ async function main() {
 
     const libraryPage = await context.newPage();
     await libraryPage.goto(`chrome-extension://${extensionId}/library.html`);
-    await libraryPage.waitForSelector(".episode-row");
-    const libraryState = await libraryPage.evaluate(() => ({
-      episodeLabel: document.querySelector(".episode-identity h4")?.textContent,
-      highestEpisode: document.querySelector(
-        '[data-stat="max-watched"] .stat-value'
-      )?.textContent,
-      latestEpisode: document.querySelector(
-        '[data-stat="latest-episode"] .stat-value'
-      )?.textContent,
-      newEpisodeTags: document.querySelectorAll(".new-episode-tag").length,
-      showName: document.querySelector(".detail-title-copy h2")?.textContent
+    await libraryPage.waitForSelector(".show-card");
+    const cardState = await libraryPage.evaluate(() => ({
+      progress: document.querySelector(".show-card-progress")?.textContent.trim(),
+      showName: document.querySelector(".show-card-name")?.textContent,
+      statusButtons: document.querySelectorAll(".show-status-button").length
     }));
-    assert.equal(libraryState.showName, "庆余年");
-    assert.equal(libraryState.episodeLabel, "第 12 集");
-    assert.equal(libraryState.highestEpisode, "第 12 集");
-    assert.equal(libraryState.latestEpisode, "第 13 集");
-    assert.equal(libraryState.newEpisodeTags, 1);
+    assert.equal(cardState.showName, "庆余年");
+    assert.match(cardState.progress, /看到 第 12 集/);
+    assert.equal(cardState.statusButtons, 3);
 
     const libraryResumePagePromise = context.waitForEvent("page", {
       timeout: 15000
@@ -489,6 +490,25 @@ async function main() {
 
     await libraryResumePage.close();
     await libraryPage.bringToFront();
+    await libraryPage.click(".show-card-main");
+    await libraryPage.waitForSelector(".episode-row");
+    const libraryState = await libraryPage.evaluate(() => ({
+      episodeLabel: document.querySelector(".episode-identity h4")?.textContent,
+      highestEpisode: document.querySelector(
+        '[data-stat="max-watched"] .stat-value'
+      )?.textContent,
+      latestEpisode: document.querySelector(
+        '[data-stat="latest-episode"] .stat-value'
+      )?.textContent,
+      newEpisodeTags: document.querySelectorAll(".new-episode-tag").length,
+      showName: document.querySelector(".detail-title-copy h2")?.textContent
+    }));
+    assert.equal(libraryState.showName, "庆余年");
+    assert.equal(libraryState.episodeLabel, "第 12 集");
+    assert.equal(libraryState.highestEpisode, "第 12 集");
+    assert.equal(libraryState.latestEpisode, "第 13 集");
+    assert.equal(libraryState.newEpisodeTags, 1);
+
     const episodeOpenPagePromise = context.waitForEvent("page", {
       timeout: 15000
     });
@@ -522,43 +542,47 @@ async function main() {
     assert.ok(Number(await episodeOpenPosition.jsonValue()) >= 1);
     await episodeOpenPage.close();
     await libraryPage.bringToFront();
+    await libraryPage.click("[data-close-detail]");
+    await libraryPage.waitForSelector(".show-card");
 
-    const pinSelector = `[data-pin-show-id="${stored[recordKey].id}"]`;
-    await libraryPage.click(pinSelector);
+    const favoriteSelector =
+      `[data-status-show-id="${stored[recordKey].id}"]` +
+      '[data-status-action="favorite"]';
+    await libraryPage.click(favoriteSelector);
     await libraryPage.waitForFunction(
       (selector) => {
         const button = document.querySelector(selector);
         return button && !button.disabled &&
           button.getAttribute("aria-pressed") === "true";
       },
-      pinSelector
+      favoriteSelector
     );
-    const pinnedRecord = await worker.evaluate(
+    const favoritedRecord = await worker.evaluate(
       (key) =>
         new Promise((resolve) => {
           chrome.storage.sync.get(key, (result) => resolve(result[key]));
         }),
       recordKey
     );
-    assert.equal(pinnedRecord.pinned, true);
+    assert.equal(favoritedRecord.favorite, true);
 
-    await libraryPage.click(pinSelector);
+    await libraryPage.click(favoriteSelector);
     await libraryPage.waitForFunction(
       (selector) => {
         const button = document.querySelector(selector);
         return button && !button.disabled &&
           button.getAttribute("aria-pressed") === "false";
       },
-      pinSelector
+      favoriteSelector
     );
-    const unpinnedRecord = await worker.evaluate(
+    const unfavoritedRecord = await worker.evaluate(
       (key) =>
         new Promise((resolve) => {
           chrome.storage.sync.get(key, (result) => resolve(result[key]));
         }),
       recordKey
     );
-    assert.equal(unpinnedRecord.pinned, false);
+    assert.equal(unfavoritedRecord.favorite, false);
 
     console.log(
       JSON.stringify(
@@ -566,9 +590,9 @@ async function main() {
           extensionId,
           latestCheck,
           libraryState,
-          pinState: {
-            pinned: pinnedRecord.pinned,
-            unpinned: unpinnedRecord.pinned
+          favoriteState: {
+            favorited: favoritedRecord.favorite,
+            unfavorited: unfavoritedRecord.favorite
           },
           resumedSession: {
             autoResumed: resumedSession.autoResumed,

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>观看记录 - 剧迹</title>
+    <title>追剧列表 - 剧迹</title>
     <link rel="stylesheet" href="library.css">
   </head>
   <body>
@@ -90,9 +90,18 @@
           </div>
           <button
             class="icon-button"
+            id="settingsButton"
+            type="button"
+            aria-label="全局设置"
+            title="全局设置"
+          >
+            <span class="icon" data-icon="settings" data-icon-size="18"></span>
+          </button>
+          <button
+            class="icon-button"
             id="refreshButton"
             type="button"
-            aria-label="刷新观看记录"
+            aria-label="刷新追剧列表"
             title="刷新"
           >
             <span class="icon" data-icon="refresh-cw" data-icon-size="19"></span>
@@ -102,7 +111,7 @@
 
       <nav class="view-tabs" aria-label="管理页面">
         <button class="view-tab is-active" id="libraryTab" type="button" data-view="library">
-          观看记录
+          追剧列表
         </button>
         <button class="view-tab" id="devicesTab" type="button" data-view="devices">
           <span>设备列表</span>
@@ -112,24 +121,115 @@
 
       <main>
         <section class="workspace" id="libraryView">
-          <aside class="shows-panel" aria-labelledby="showsTitle">
-            <div class="panel-heading">
-              <div>
-                <p class="eyebrow">资料库</p>
-                <h2 id="showsTitle">追踪剧集</h2>
+          <div class="library-dashboard" id="libraryDashboard">
+            <header class="library-heading">
+              <div class="library-heading-copy">
+                <h2 id="showsTitle">追剧列表</h2>
               </div>
-              <span class="count" id="showCount">0</span>
-            </div>
+              <div class="library-heading-actions">
+                <span class="count" id="showCount">0</span>
+                <button class="button button-secondary button-compact" id="exportButton" type="button">
+                  <span class="icon" data-icon="download" data-icon-size="16"></span>
+                  <span>导出</span>
+                </button>
+                <button class="button button-secondary button-compact" id="importButton" type="button">
+                  <span class="icon" data-icon="upload" data-icon-size="16"></span>
+                  <span>导入</span>
+                </button>
+                <input id="importFile" type="file" accept="application/json,.json" hidden>
+              </div>
+            </header>
 
-            <label class="search-field" for="showSearch">
-              <span class="icon" data-icon="search" data-icon-size="17"></span>
-              <input
-                id="showSearch"
-                type="search"
-                autocomplete="off"
-                placeholder="搜索剧名或集数"
-              >
-            </label>
+            <div class="library-controls">
+              <div class="library-category-tabs" role="tablist" aria-label="观看分类">
+                <button
+                  class="library-category-tab is-active"
+                  type="button"
+                  role="tab"
+                  data-category="watching"
+                  aria-selected="true"
+                >
+                  <span>追剧列表</span>
+                  <span class="count" data-category-count="watching">0</span>
+                </button>
+                <button
+                  class="library-category-tab"
+                  type="button"
+                  role="tab"
+                  data-category="favorite"
+                  aria-selected="false"
+                >
+                  <span>特别关注</span>
+                  <span class="count" data-category-count="favorite">0</span>
+                </button>
+                <button
+                  class="library-category-tab"
+                  type="button"
+                  role="tab"
+                  data-category="completed"
+                  aria-selected="false"
+                >
+                  <span>已完结</span>
+                  <span class="count" data-category-count="completed">0</span>
+                </button>
+                <button
+                  class="library-category-tab"
+                  type="button"
+                  role="tab"
+                  data-category="cold"
+                  aria-selected="false"
+                >
+                  <span>冷宫</span>
+                  <span class="count" data-category-count="cold">0</span>
+                </button>
+              </div>
+
+              <div class="library-filter-actions">
+                <div class="library-sort-control">
+                  <label class="sort-field" for="showSort">
+                    <span>排序</span>
+                    <select id="showSort" aria-label="排序方式">
+                      <option value="name">名称</option>
+                      <option value="lastWatched" selected>观看时间</option>
+                      <option value="updated">更新时间</option>
+                    </select>
+                  </label>
+                  <div
+                    class="sort-direction-control"
+                    role="group"
+                    aria-label="排序方向"
+                  >
+                    <button
+                      class="sort-direction-option"
+                      type="button"
+                      data-sort-direction="asc"
+                      aria-pressed="false"
+                    >
+                      <span class="icon" data-icon="arrow-up" data-icon-size="14"></span>
+                      <span>正序</span>
+                    </button>
+                    <button
+                      class="sort-direction-option is-active"
+                      type="button"
+                      data-sort-direction="desc"
+                      aria-pressed="true"
+                    >
+                      <span class="icon" data-icon="arrow-down" data-icon-size="14"></span>
+                      <span>逆序</span>
+                    </button>
+                  </div>
+                </div>
+                <label class="search-field" for="showSearch">
+                  <span class="icon" data-icon="search" data-icon-size="17"></span>
+                  <input
+                    id="showSearch"
+                    type="search"
+                    autocomplete="off"
+                    placeholder="搜索剧名或集数"
+                  >
+                </label>
+              </div>
+            </div>
 
             <section class="sync-card" id="syncState" aria-labelledby="syncCardTitle">
               <div class="sync-card-heading">
@@ -154,35 +254,15 @@
             </section>
 
             <div class="shows-list" id="showsList" aria-live="polite">
-              <div class="sidebar-skeleton">
+              <div class="show-card-skeleton">
                 <span class="skeleton"></span>
                 <span class="skeleton"></span>
                 <span class="skeleton"></span>
               </div>
             </div>
+          </div>
 
-            <div class="backup-actions">
-              <button class="button button-secondary button-compact" id="exportButton" type="button">
-                <span class="icon" data-icon="download" data-icon-size="16"></span>
-                <span>导出备份</span>
-              </button>
-              <button class="button button-secondary button-compact" id="importButton" type="button">
-                <span class="icon" data-icon="upload" data-icon-size="16"></span>
-                <span>导入备份</span>
-              </button>
-              <input id="importFile" type="file" accept="application/json,.json" hidden>
-            </div>
-          </aside>
-
-          <section class="detail-panel" id="detailPanel" aria-live="polite">
-            <div class="detail-loading">
-              <div class="skeleton skeleton-heading"></div>
-              <div class="skeleton skeleton-stats"></div>
-              <div class="skeleton skeleton-line"></div>
-              <div class="skeleton skeleton-line"></div>
-            </div>
-          </section>
-        </section>
+          <section class="detail-panel" id="detailPanel" aria-live="polite" hidden></section>
         </section>
 
         <section class="device-view" id="devicesView" hidden>
@@ -225,6 +305,63 @@
           <button class="button button-danger" id="confirmDeleteButton" type="submit">
             <span class="icon" data-icon="trash-2" data-icon-size="17"></span>
             <span>删除</span>
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog
+      class="delete-dialog settings-dialog"
+      id="settingsDialog"
+      aria-labelledby="settingsTitle"
+    >
+      <form class="delete-panel" id="settingsForm">
+        <div class="dialog-heading">
+          <div>
+            <p class="eyebrow">全局设置</p>
+            <h2 id="settingsTitle">跳过默认值</h2>
+          </div>
+          <button
+            class="icon-button"
+            id="cancelSettingsIcon"
+            type="button"
+            aria-label="关闭设置"
+            title="关闭"
+          >
+            <span class="icon" data-icon="x" data-icon-size="18"></span>
+          </button>
+        </div>
+        <div class="settings-fields">
+          <label class="settings-field" for="defaultSkipIntro">
+            <span>跳过开头（秒）</span>
+            <input
+              id="defaultSkipIntro"
+              type="number"
+              min="0"
+              max="600"
+              step="1"
+              required
+            >
+          </label>
+          <label class="settings-field" for="defaultSkipEnding">
+            <span>跳过结尾（秒）</span>
+            <input
+              id="defaultSkipEnding"
+              type="number"
+              min="0"
+              max="600"
+              step="1"
+              required
+            >
+          </label>
+        </div>
+        <p class="settings-help">单个剧集可单独覆盖；设为 0 表示不跳过。</p>
+        <p class="delete-error" id="settingsError" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button class="button button-secondary" id="cancelSettingsButton" type="button">取消</button>
+          <button class="button button-primary" id="saveSettingsButton" type="submit">
+            <span class="icon" data-icon="check" data-icon-size="16"></span>
+            <span>保存设置</span>
           </button>
         </div>
       </form>

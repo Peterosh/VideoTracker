@@ -10,6 +10,8 @@ const assetsDirectory = path.join(root, "assets");
 const storeAssetsDirectory = path.join(root, "store", "assets");
 
 const iconMap = {
+  "arrow-down": "ArrowDown",
+  "arrow-up": "ArrowUp",
   check: "Check",
   "chevron-left": "ChevronLeft",
   "chevron-right": "ChevronRight",
@@ -19,6 +21,8 @@ const iconMap = {
   download: "Download",
   "external-link": "ExternalLink",
   film: "Film",
+  heart: "Heart",
+  "heart-crack": "HeartCrack",
   languages: "Languages",
   "layout-list": "LayoutList",
   "loader-circle": "LoaderCircle",
@@ -28,6 +32,7 @@ const iconMap = {
   play: "Play",
   "refresh-cw": "RefreshCw",
   search: "Search",
+  settings: "Settings",
   "trash-2": "Trash2",
   upload: "Upload",
   x: "X"

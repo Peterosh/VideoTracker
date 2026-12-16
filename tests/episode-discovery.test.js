@@ -80,6 +80,10 @@ test("prefers the tracked show playlist over recommendation update text", () => 
   assert.equal(result.number, 104);
   assert.equal(result.label, "第 104 集");
   assert.equal(result.source, "url");
+  assert.equal(
+    result.url,
+    "https://cn.211dm.com/anime/01b4f32464ea949eafbcaed8/play/1/104.html"
+  );
 });
 
 test("prefers explicit update text over higher recommendation links", () => {
@@ -112,6 +116,65 @@ test("only compares episode links from the tracked show URL", () => {
 
   assert.equal(result.number, 13);
   assert.equal(result.source, "url");
+  assert.equal(
+    result.url,
+    "https://video.example.com/show/example/episode-13.html"
+  );
+});
+
+test("captures episode links when the episode number is only in the anchor text", () => {
+  const result = EpisodeDiscovery.extractLatestEpisode(
+    `
+      <a href="/x/cover/abc123/vid123.html">第 3 集</a>
+      <a href="/x/cover/abc123/vid456.html">第 13 集</a>
+    `,
+    {
+      currentUrl: "https://v.qq.com/x/cover/abc123/vid123.html"
+    }
+  );
+
+  assert.equal(result.number, 13);
+  assert.equal(result.label, "第 13 集");
+  assert.equal(result.source, "url");
+  assert.equal(
+    result.url,
+    "https://v.qq.com/x/cover/abc123/vid456.html"
+  );
+});
+
+test("derives common next-episode URLs without changing unrelated segments", () => {
+  assert.equal(
+    EpisodeDiscovery.deriveEpisodeUrl(
+      "https://v.qq.com/x/cover/abc123/ep3.html",
+      3,
+      4
+    ),
+    "https://v.qq.com/x/cover/abc123/ep4.html"
+  );
+  assert.equal(
+    EpisodeDiscovery.deriveEpisodeUrl(
+      "https://cn.211dm.com/anime/show/play/1/103.html",
+      103,
+      104
+    ),
+    "https://cn.211dm.com/anime/show/play/1/104.html"
+  );
+  assert.equal(
+    EpisodeDiscovery.deriveEpisodeUrl(
+      "https://video.example.com/watch?ep=12&lang=zh",
+      12,
+      13
+    ),
+    "https://video.example.com/watch?ep=13&lang=zh"
+  );
+  assert.equal(
+    EpisodeDiscovery.deriveEpisodeUrl(
+      "https://video.example.com/x/cover/abc123/vid987.html",
+      12,
+      13
+    ),
+    ""
+  );
 });
 
 test("decodes escaped unicode before extracting an episode", () => {

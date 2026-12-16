@@ -5,22 +5,58 @@
   const I18n = globalThis.VideoTrackerI18n;
   const iconPaths = globalThis.VideoTrackerIconPaths || {};
   const languageLabels = { en: "English", zh: "中文" };
+  const defaultSettings = Object.freeze({
+    defaultSkipEndingSeconds: 120,
+    defaultSkipIntroSeconds: 120
+  });
+  const SORT_STORAGE_KEY = "vt.librarySort";
+  const SORT_DIRECTION_STORAGE_KEY = "vt.librarySortDirection";
+  const validSortModes = new Set([
+    "updated",
+    "lastWatched",
+    "name"
+  ]);
+  function defaultSortDirection(sortMode) {
+    return sortMode === "name" ? "asc" : "desc";
+  }
+  function readStoredSortMode() {
+    try {
+      const stored = localStorage.getItem(SORT_STORAGE_KEY) || "";
+      return validSortModes.has(stored) ? stored : "lastWatched";
+    } catch (_error) {
+      return "lastWatched";
+    }
+  }
+  function readStoredSortDirection(sortMode) {
+    try {
+      const stored = localStorage.getItem(SORT_DIRECTION_STORAGE_KEY) || "";
+      return stored === "asc" || stored === "desc"
+        ? stored
+        : defaultSortDirection(sortMode);
+    } catch (_error) {
+      return defaultSortDirection(sortMode);
+    }
+  }
+  const initialSortMode = readStoredSortMode();
   const state = {
     actionPointerGuard: null,
+    category: "watching",
     device: null,
     devices: [],
+    episodeFilter: "all",
     episodes: [],
-    filter: "all",
     languageMenuOpen: false,
     networkInfoEnabled: false,
     pendingDelete: null,
-    pinPending: new Set(),
-    pinPointerActive: false,
-    pinRenderPending: false,
     query: "",
     resumePendingShowId: null,
     selectedShowId: null,
+    settings: { ...defaultSettings },
     shows: [],
+    skipDrafts: new Map(),
+    sort: initialSortMode,
+    sortDirection: readStoredSortDirection(initialSortMode),
+    statusPending: new Map(),
     syncIssue: null,
     syncState: null,
     toastTimer: null,
@@ -31,6 +67,12 @@
   const elements = {
     cancelDeleteButton: document.getElementById("cancelDeleteButton"),
     cancelDeleteSecondary: document.getElementById("cancelDeleteSecondary"),
+    categoryButtons: Array.from(
+      document.querySelectorAll("[data-category]")
+    ),
+    categoryCounts: Array.from(
+      document.querySelectorAll("[data-category-count]")
+    ),
     confirmDeleteButton: document.getElementById("confirmDeleteButton"),
     detailPanel: document.getElementById("detailPanel"),
     deviceCount: document.getElementById("deviceCount"),
@@ -46,18 +88,32 @@
       document.querySelectorAll("[data-language]")
     ),
     libraryTab: document.getElementById("libraryTab"),
+    libraryDashboard: document.getElementById("libraryDashboard"),
     libraryView: document.getElementById("libraryView"),
     networkInfoToggle: document.getElementById("networkInfoToggle"),
     deleteDialog: document.getElementById("deleteDialog"),
     deleteError: document.getElementById("deleteError"),
     deleteForm: document.getElementById("deleteForm"),
     deleteMessage: document.getElementById("deleteMessage"),
+    defaultSkipEnding: document.getElementById("defaultSkipEnding"),
+    defaultSkipIntro: document.getElementById("defaultSkipIntro"),
     exportButton: document.getElementById("exportButton"),
     importButton: document.getElementById("importButton"),
     importFile: document.getElementById("importFile"),
     refreshButton: document.getElementById("refreshButton"),
+    saveSettingsButton: document.getElementById("saveSettingsButton"),
+    settingsButton: document.getElementById("settingsButton"),
+    settingsDialog: document.getElementById("settingsDialog"),
+    settingsError: document.getElementById("settingsError"),
+    settingsForm: document.getElementById("settingsForm"),
+    cancelSettingsButton: document.getElementById("cancelSettingsButton"),
+    cancelSettingsIcon: document.getElementById("cancelSettingsIcon"),
     showCount: document.getElementById("showCount"),
     showSearch: document.getElementById("showSearch"),
+    showSort: document.getElementById("showSort"),
+    sortDirectionButtons: Array.from(
+      document.querySelectorAll("[data-sort-direction]")
+    ),
     showsList: document.getElementById("showsList"),
     syncLastTime: document.getElementById("syncLastTime"),
     syncExtensionId: document.getElementById("syncExtensionId"),
@@ -220,14 +276,38 @@
     }
   }
 
-  function showToast(message, isError) {
+  function showToast(message, isError, action) {
     clearTimeout(state.toastTimer);
-    elements.toast.textContent = message;
+    elements.toast.replaceChildren();
+    const messageNode = document.createElement("span");
+    messageNode.className = "toast-message";
+    messageNode.textContent = message;
+    elements.toast.append(messageNode);
+    const hasAction = Boolean(
+      action &&
+      action.label &&
+      typeof action.onClick === "function"
+    );
+    if (hasAction) {
+      const actionButton = document.createElement("button");
+      actionButton.className = "toast-action";
+      actionButton.type = "button";
+      actionButton.textContent = action.label;
+      actionButton.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        clearTimeout(state.toastTimer);
+        elements.toast.classList.remove("is-visible", "has-action");
+        action.onClick();
+      });
+      elements.toast.append(actionButton);
+    }
     elements.toast.classList.toggle("is-error", Boolean(isError));
+    elements.toast.classList.toggle("has-action", hasAction);
     elements.toast.classList.add("is-visible");
     state.toastTimer = setTimeout(() => {
-      elements.toast.classList.remove("is-visible");
-    }, 2800);
+      elements.toast.classList.remove("is-visible", "has-action");
+    }, hasAction ? 6000 : 2800);
   }
 
   function siteInitial(site, label) {
@@ -347,34 +427,94 @@
     return haystack.includes(query);
   }
 
+  function showMatchesCategory(show, category) {
+    if (category === "completed") {
+      return Boolean(show.completed);
+    }
+    if (category === "cold") {
+      return !show.completed && Boolean(show.cold);
+    }
+    if (category === "favorite") {
+      return !show.completed && !show.cold && Boolean(show.favorite);
+    }
+    return !show.completed && !show.cold;
+  }
+
+  function getCategoryShows(category) {
+    return state.shows.filter((show) =>
+      showMatchesCategory(show, category)
+    );
+  }
+
+  function showLastWatchedAt(show) {
+    return (
+      Number(show && show.progressUpdatedAt) ||
+      Number(show && show.updatedAt) ||
+      0
+    );
+  }
+
   function sortShows(records) {
-    return [...records].sort((left, right) => {
-      if (Boolean(left.pinned) !== Boolean(right.pinned)) {
-        return left.pinned ? -1 : 1;
-      }
-      if (left.pinned) {
-        const pinnedOrder =
-          Number(right.pinnedAt) - Number(left.pinnedAt);
-        if (pinnedOrder !== 0) {
-          return pinnedOrder;
+    const direction = state.sortDirection === "asc" ? 1 : -1;
+    const compareNames = (left, right) =>
+      String(left.name || "").localeCompare(
+        String(right.name || ""),
+        I18n.locale,
+        {
+          numeric: true,
+          sensitivity: "base"
         }
+      );
+    return [...records].sort((left, right) => {
+      if (state.sort === "name") {
+        return (
+          compareNames(left, right) * direction ||
+          Number(right.updatedAt) - Number(left.updatedAt) ||
+          String(left.id).localeCompare(String(right.id))
+        );
       }
-      return Number(right.updatedAt) - Number(left.updatedAt);
+      const leftValue =
+        state.sort === "lastWatched"
+          ? showLastWatchedAt(left)
+          : Number(left.updatedAt) || 0;
+      const rightValue =
+        state.sort === "lastWatched"
+          ? showLastWatchedAt(right)
+          : Number(right.updatedAt) || 0;
+      return (
+        (leftValue - rightValue) * direction ||
+        compareNames(left, right) ||
+        String(left.id).localeCompare(String(right.id))
+      );
     });
   }
 
-  function applyPendingPinState(records) {
+  function applyPendingStatusState(records) {
     return sortShows(
       records.map((show) => {
-        if (!state.pinPending.has(show.id)) {
+        if (!state.statusPending.has(show.id)) {
           return show;
         }
         const optimistic = state.shows.find((item) => item.id === show.id);
         return optimistic
           ? {
               ...show,
-              pinned: optimistic.pinned,
-              pinnedAt: optimistic.pinnedAt
+              cold: Boolean(optimistic.cold),
+              coldAt: Number(optimistic.coldAt) || 0,
+              completed: Boolean(optimistic.completed),
+              completedAt: Number(optimistic.completedAt) || 0,
+              favorite: Boolean(optimistic.favorite),
+              favoriteAt: Number(optimistic.favoriteAt) || 0,
+              progressUpdatedAt:
+                Number(optimistic.progressUpdatedAt) ||
+                Number(show.progressUpdatedAt) ||
+                0,
+              status: optimistic.status || show.status || "normal",
+              statusUpdatedAt:
+                Number(optimistic.statusUpdatedAt) ||
+                Number(show.statusUpdatedAt) ||
+                0,
+              updatedAt: Number(optimistic.updatedAt) || Number(show.updatedAt)
             }
           : show;
       })
@@ -384,8 +524,52 @@
   function getVisibleShows() {
     const query = Core.normalizeText(state.query).toLocaleLowerCase();
     return sortShows(
-      state.shows.filter((show) => showMatchesQuery(show, query))
+      getCategoryShows(state.category).filter((show) =>
+        showMatchesQuery(show, query)
+      )
     );
+  }
+
+  function watchProgressSummary(show) {
+    const watched = maxWatchedLabel(show);
+    const latestNumber = Number(show.latestEpisodeNumber) || 0;
+    const total =
+      latestNumber > 0 ? latestEpisodeLabel(show) : I18n.t("未知");
+    return { total, watched };
+  }
+
+  function normalizedSettings(settings) {
+    const source = settings && typeof settings === "object" ? settings : {};
+    const normalize = (value, fallback) => {
+      const number = Number(value);
+      return Number.isFinite(number)
+        ? Math.max(0, Math.min(600, Math.round(number)))
+        : fallback;
+    };
+    return {
+      defaultSkipEndingSeconds: normalize(
+        source.defaultSkipEndingSeconds,
+        defaultSettings.defaultSkipEndingSeconds
+      ),
+      defaultSkipIntroSeconds: normalize(
+        source.defaultSkipIntroSeconds,
+        defaultSettings.defaultSkipIntroSeconds
+      )
+    };
+  }
+
+  function effectiveSkipSettings(show) {
+    const defaults = normalizedSettings(state.settings);
+    return {
+      skipEndingSeconds:
+        show && show.skipEndingSeconds != null
+          ? Number(show.skipEndingSeconds)
+          : defaults.defaultSkipEndingSeconds,
+      skipIntroSeconds:
+        show && show.skipIntroSeconds != null
+          ? Number(show.skipIntroSeconds)
+          : defaults.defaultSkipIntroSeconds
+    };
   }
 
   function updateSyncState() {
@@ -591,35 +775,92 @@
     I18n.localize(elements.deviceList);
   }
 
+  function renderCategoryTabs() {
+    for (const button of elements.categoryButtons) {
+      const active = button.dataset.category === state.category;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-selected", String(active));
+    }
+    for (const count of elements.categoryCounts) {
+      const category = count.dataset.categoryCount;
+      count.textContent = String(getCategoryShows(category).length);
+    }
+  }
+
+  function renderSortDirectionButtons() {
+    for (const button of elements.sortDirectionButtons) {
+      const active =
+        button.dataset.sortDirection === state.sortDirection;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  function renderShowStatusButton(show, config) {
+    const pendingAction = state.statusPending.get(show.id) || "";
+    const active = Boolean(show[config.action]);
+    const processing =
+      pendingAction === config.action ||
+      (pendingAction === "normal" && active);
+    const disabled = Boolean(pendingAction);
+    const title = I18n.t(
+      active ? config.activeLabel : config.inactiveLabel
+    );
+    const ariaLabel = I18n.t(
+      active ? config.activeAria : config.inactiveAria,
+      { name: show.name }
+    );
+    return `
+      <button
+        class="icon-button show-status-button is-${config.action}${
+          active ? " is-active" : ""
+        }${processing ? " is-pending" : ""}"
+        type="button"
+        data-status-show-id="${escapeAttr(show.id)}"
+        data-status-action="${config.action}"
+        ${disabled ? "disabled aria-busy=\"true\"" : ""}
+        aria-label="${escapeAttr(ariaLabel)}"
+        aria-pressed="${active}"
+        title="${escapeAttr(title)}"
+      >
+        ${iconMarkup(
+          processing ? "loader-circle" : config.icon,
+          config.iconSize || 17
+        )}
+      </button>
+    `;
+  }
+
   function renderShows() {
+    renderCategoryTabs();
+    renderSortDirectionButtons();
     const visibleShows = getVisibleShows();
     elements.showCount.textContent = String(visibleShows.length);
-    if (state.pinPointerActive) {
-      state.pinRenderPending = true;
-      return;
-    }
     const renderSignature = JSON.stringify({
+      category: state.category,
       query: state.query,
-      selectedShowId: state.selectedShowId,
+      sort: state.sort,
+      sortDirection: state.sortDirection,
       shows: visibleShows.map((show) => ({
-        active: show.id === state.selectedShowId,
+        cold: Boolean(show.cold),
+        completed: Boolean(show.completed),
         episodeCount: getEpisodesForShow(show.id).length,
         episodeLabel: show.episodeLabel,
+        favorite: Boolean(show.favorite),
         hasNewEpisode: Boolean(show.hasNewEpisode),
         id: show.id,
-        latestCheckedAt: Number(show.latestCheckedAt) || 0,
-        latestCheckError: show.latestCheckError || "",
         latestEpisodeLabel: show.latestEpisodeLabel || "",
         latestEpisodeNumber: Number(show.latestEpisodeNumber) || 0,
+        latestCheckError: show.latestCheckError || "",
         latestEpisodeStatus: show.latestEpisodeStatus || "unknown",
         maxWatchedEpisodeLabel: show.maxWatchedEpisodeLabel || "",
         maxWatchedEpisodeNumber: Number(show.maxWatchedEpisodeNumber) || 0,
         name: show.name,
-        pending: state.pinPending.has(show.id),
-        pinned: Boolean(show.pinned),
-        pinnedAt: Number(show.pinnedAt) || 0,
+        pendingAction: state.statusPending.get(show.id) || "",
+        progressUpdatedAt: Number(show.progressUpdatedAt) || 0,
         site: show.site,
-        siteLabel: show.siteLabel
+        siteLabel: show.siteLabel,
+        updatedAt: Number(show.updatedAt) || 0
       })),
       total: state.shows.length
     });
@@ -643,9 +884,21 @@
     }
 
     if (!visibleShows.length) {
+      const emptyLabels = {
+        cold: "冷宫为空",
+        completed: "已完结为空",
+        favorite: "特别关注为空",
+        watching: "追剧列表为空"
+      };
+      const message = state.query
+        ? I18n.t("没有匹配的剧集")
+        : I18n.t(emptyLabels[state.category] || "追剧列表为空");
       elements.showsList.innerHTML = `
-        <div class="episode-empty">
-          <span>没有匹配的剧集</span>
+        <div class="detail-empty category-empty">
+          <div>
+            <span class="empty-icon">${iconMarkup("layout-list", 25)}</span>
+            <p>${escapeHtml(message)}</p>
+          </div>
         </div>
       `;
       I18n.localize(elements.showsList);
@@ -654,44 +907,56 @@
 
     elements.showsList.innerHTML = visibleShows
       .map((show) => {
-        const episodes = getEpisodesForShow(show.id);
-        const active = show.id === state.selectedShowId;
-        const pinPending = state.pinPending.has(show.id);
-        const highestLabel = maxWatchedLabel(show);
-        const latestLabel = latestEpisodeLabel(show);
+        const pendingAction = state.statusPending.get(show.id) || "";
+        const resumePending = state.resumePendingShowId === show.id;
+        const progressSummary = watchProgressSummary(show);
+        const lastWatchedAt = showLastWatchedAt(show);
+        const updatedAt = Number(show.updatedAt) || lastWatchedAt;
+        const latestFailed =
+          Boolean(show.latestCheckError) ||
+          show.latestEpisodeStatus === "error";
+        const statusButton = (config) =>
+          renderShowStatusButton(show, config);
         return `
-          <div class="show-item${active ? " is-active" : ""}${
-            show.pinned ? " is-pinned" : ""
-          }">
+          <article class="show-card${
+            show.favorite ? " is-favorite" : ""
+          }${show.cold ? " is-cold" : ""}${
+            show.completed ? " is-completed" : ""
+          }" data-show-card="${escapeAttr(show.id)}">
             <button
-              class="show-item-main"
+              class="show-card-main"
               type="button"
               data-show-id="${escapeAttr(show.id)}"
-              aria-pressed="${active}"
+              aria-label="${escapeAttr(
+                I18n.t("查看{name}详情", { name: show.name })
+              )}"
             >
-              <span
-                class="site-marker"
-                data-site="${escapeAttr(show.site)}"
-                aria-hidden="true"
-              >${escapeHtml(siteInitial(show.site, show.siteLabel))}</span>
-              <span class="show-copy">
-                <span class="show-name">${escapeHtml(show.name)}</span>
-                <span class="show-meta">
-                  ${escapeHtml(
-                    I18n.episodeLabel(show.episodeLabel || "集数待识别")
-                  )}
-                  · ${escapeHtml(
-                    I18n.t("{count} 集记录", { count: episodes.length })
-                  )}
+              <span class="show-card-top">
+                <span class="show-card-identity">
+                  <span
+                    class="site-marker"
+                    data-site="${escapeAttr(show.site)}"
+                    aria-hidden="true"
+                  >${escapeHtml(siteInitial(show.site, show.siteLabel))}</span>
+                  <span class="show-card-site">${escapeHtml(
+                    I18n.siteLabel(show.siteLabel || "网页视频")
+                  )}</span>
                 </span>
-                <span class="show-meta show-meta-secondary">
-                  <span class="show-meta-item">${escapeHtml(
-                    I18n.t("最高 {episode}", { episode: highestLabel })
-                  )}</span>
-                  <span class="meta-separator">·</span>
-                  <span class="show-meta-item">${escapeHtml(
-                    I18n.t("最新 {episode}", { episode: latestLabel })
-                  )}</span>
+                <span class="show-card-badges">
+                  ${
+                    latestFailed
+                      ? `<span
+                          class="latest-failed-tag"
+                          aria-label="${escapeAttr(I18n.t("获取集数失败"))}"
+                          title="${escapeAttr(
+                            localizeLatestCheckError(show.latestCheckError) ||
+                              I18n.t("获取集数失败")
+                          )}"
+                        >${iconMarkup("x", 11)}<span>${escapeHtml(
+                          I18n.t("获取集数失败")
+                        )}</span></span>`
+                      : ""
+                  }
                   ${
                     show.hasNewEpisode
                       ? `<span
@@ -701,39 +966,108 @@
                         >${escapeHtml(I18n.t("新集"))}</span>`
                       : ""
                   }
+                  <span class="show-card-open" aria-hidden="true">${iconMarkup(
+                    "chevron-right",
+                    17
+                  )}</span>
                 </span>
               </span>
-              <span class="chevron">${iconMarkup("chevron-right", 16)}</span>
+              <span class="show-card-name">${escapeHtml(show.name)}</span>
+              <span class="show-card-progress">
+                ${escapeHtml(
+                  I18n.t("看到 {watched} / 共 {total}", {
+                    total: progressSummary.total,
+                    watched: progressSummary.watched
+                  })
+                )}
+              </span>
+              <span class="show-card-times">
+                <span
+                  class="show-card-last-watched"
+                  title="${escapeAttr(
+                    I18n.t("最后观看 {time}", {
+                      time: I18n.relativeTime(lastWatchedAt)
+                    })
+                  )}"
+                >
+                  ${iconMarkup("clock", 14)}
+                  <span>${escapeHtml(
+                    I18n.t("最后观看 {time}", {
+                      time: formatDate(lastWatchedAt)
+                    })
+                  )}</span>
+                </span>
+                <span
+                  class="show-card-updated-time"
+                  title="${escapeAttr(
+                    I18n.t("更新时间 {time}", {
+                      time: I18n.relativeTime(updatedAt)
+                    })
+                  )}"
+                >
+                  ${iconMarkup("refresh-cw", 13)}
+                  <span>${escapeHtml(
+                    I18n.t("更新时间 {time}", {
+                      time: formatDate(updatedAt)
+                    })
+                  )}</span>
+                </span>
+              </span>
             </button>
-            <button
-              class="icon-button show-pin-button${show.pinned ? " is-pinned" : ""}${
-                pinPending ? " is-pending" : ""
-              }"
-              type="button"
-              data-pin-show-id="${escapeAttr(show.id)}"
-              ${pinPending ? "disabled aria-busy=\"true\"" : ""}
-              aria-label="${escapeAttr(
-                pinPending
-                  ? I18n.t("处理中")
-                  : I18n.t(
-                      show.pinned ? "取消置顶{name}" : "置顶{name}",
-                      { name: show.name }
-                    )
-              )}"
-              aria-pressed="${Boolean(show.pinned)}"
-              title="${escapeAttr(
-                I18n.t(
-                  pinPending
-                    ? "处理中"
-                    : show.pinned
-                      ? "取消置顶"
-                      : "置顶"
-                )
-              )}"
-            >
-              ${iconMarkup(pinPending ? "loader-circle" : "pin", 16)}
-            </button>
-          </div>
+            <footer class="show-card-actions">
+              <button
+                class="button button-primary show-card-watch"
+                type="button"
+                data-resume-show-id="${escapeAttr(show.id)}"
+                data-idle-label="${escapeAttr(I18n.t("观看"))}"
+                ${resumePending ? "disabled aria-busy=\"true\"" : ""}
+              >
+                ${iconMarkup(resumePending ? "loader-circle" : "play", 15)}
+                <span>${escapeHtml(
+                  I18n.t(resumePending ? "正在续播" : "观看")
+                )}</span>
+              </button>
+              <div class="show-card-status-actions">
+                ${statusButton({
+                  action: "favorite",
+                  activeAria: "取消特别关注{name}",
+                  activeLabel: "取消特别关注",
+                  icon: "heart",
+                  inactiveAria: "加入特别关注{name}",
+                  inactiveLabel: "加入特别关注"
+                })}
+                ${statusButton({
+                  action: "cold",
+                  activeAria: "移出冷宫{name}",
+                  activeLabel: "移出冷宫",
+                  icon: "heart-crack",
+                  inactiveAria: "打入冷宫{name}",
+                  inactiveLabel: "打入冷宫"
+                })}
+                ${statusButton({
+                  action: "completed",
+                  activeAria: "取消完结{name}",
+                  activeLabel: "取消完结",
+                  icon: "circle-check",
+                  inactiveAria: "标记完结{name}",
+                  inactiveLabel: "标记完结"
+                })}
+                <button
+                  class="icon-button is-danger show-card-delete-button"
+                  type="button"
+                  data-delete-show="${escapeAttr(show.id)}"
+                  data-show-label="${escapeAttr(show.name)}"
+                  ${pendingAction ? "disabled" : ""}
+                  aria-label="${escapeAttr(
+                    I18n.t("删除{name}", { name: show.name })
+                  )}"
+                  title="${escapeAttr(I18n.t("删除剧集"))}"
+                >
+                  ${iconMarkup("trash-2", 16)}
+                </button>
+              </div>
+            </footer>
+          </article>
         `;
       })
       .join("");
@@ -853,26 +1187,19 @@
   function renderDetail() {
     const show = state.shows.find((item) => item.id === state.selectedShowId);
     if (!show) {
-      elements.detailPanel.innerHTML = `
-        <div class="detail-empty">
-          <div>
-            <span class="empty-icon">${iconMarkup("layout-list", 27)}</span>
-            <h2>选择一部剧集</h2>
-            <p>从左侧选择剧集，查看每一集的观看时长和播放位置。</p>
-          </div>
-        </div>
-      `;
-      document.title = I18n.t("观看记录 - 剧迹");
-      I18n.localize(elements.detailPanel);
+      elements.detailPanel.innerHTML = "";
+      elements.detailPanel.hidden = true;
+      elements.libraryDashboard.hidden = false;
+      document.title = I18n.t("追剧列表 - 剧迹");
       return;
     }
 
     const allEpisodes = getEpisodesForShow(show.id);
     const filteredEpisodes = allEpisodes.filter((episode) => {
-      if (state.filter === "complete") {
+      if (state.episodeFilter === "complete") {
         return isComplete(episode);
       }
-      if (state.filter === "watching") {
+      if (state.episodeFilter === "watching") {
         return !isComplete(episode);
       }
       return true;
@@ -886,14 +1213,34 @@
     const latestLabel = latestEpisodeLabel(show);
     const latestCheckError = localizeLatestCheckError(show.latestCheckError);
     const latestCheckText = latestCheckError
-      ? I18n.t("检查失败")
+      ? I18n.t("获取集数失败")
       : show.latestCheckedAt
         ? I18n.t("最近检查 {time}", {
             time: I18n.relativeTime(show.latestCheckedAt)
           })
         : I18n.t("尚未检查网站更新");
+    const defaults = normalizedSettings(state.settings);
+    const effectiveSkip = effectiveSkipSettings(show);
+    const skipDraft = state.skipDrafts.get(show.id) || null;
+    const skipIntroValue =
+      skipDraft && "skipIntroSeconds" in skipDraft
+        ? skipDraft.skipIntroSeconds
+        : show.skipIntroSeconds == null
+          ? ""
+          : String(show.skipIntroSeconds);
+    const skipEndingValue =
+      skipDraft && "skipEndingSeconds" in skipDraft
+        ? skipDraft.skipEndingSeconds
+        : show.skipEndingSeconds == null
+          ? ""
+          : String(show.skipEndingSeconds);
 
     elements.detailPanel.innerHTML = `
+      <div class="detail-view">
+      <button class="button button-secondary button-compact detail-back-button" type="button" data-close-detail>
+        ${iconMarkup("chevron-left", 16)}
+        <span>返回追剧列表</span>
+      </button>
       <header class="detail-header">
         <div class="detail-title-row">
           <div class="detail-title-copy">
@@ -943,11 +1290,17 @@
             <p class="stat-label">最高观看</p>
             <p class="stat-value stat-value-episode">${escapeHtml(highestLabel)}</p>
           </article>
-          <article class="stat-card${show.hasNewEpisode ? " is-update" : ""}" data-stat="latest-episode">
+          <article class="stat-card${show.hasNewEpisode ? " is-update" : ""}${
+            latestCheckError ? " is-error" : ""
+          }" data-stat="latest-episode">
             <p class="stat-label">网站最新</p>
             <p class="stat-value stat-value-episode${show.hasNewEpisode ? " is-accent" : ""}">${escapeHtml(latestLabel)}</p>
             ${
-              show.hasNewEpisode
+              latestCheckError
+                ? `<span class="stat-update is-error">${iconMarkup("x", 12)}<span>${escapeHtml(
+                    I18n.t("获取集数失败")
+                  )}</span></span>`
+                : show.hasNewEpisode
                 ? `<span class="stat-update">${iconMarkup("circle-check", 12)}<span>有新集</span></span>`
                 : ""
             }
@@ -980,12 +1333,79 @@
         </p>
       </header>
 
+      <section class="show-skip-panel" aria-labelledby="showSkipTitle">
+        <div class="show-skip-heading">
+          <div>
+            <h3 id="showSkipTitle">跳过设置</h3>
+            <p>留空则使用全局默认值</p>
+          </div>
+          <div class="show-skip-actions">
+            <button
+              class="button button-secondary button-compact"
+              type="button"
+              data-summarize-skip-ending="${escapeAttr(show.id)}"
+            >
+              ${iconMarkup("refresh-cw", 15)}
+              <span>总结跳过结尾</span>
+            </button>
+            <button
+              class="button button-secondary button-compact"
+              type="button"
+              data-save-show-skip="${escapeAttr(show.id)}"
+            >
+              ${iconMarkup("check", 15)}
+              <span>保存跳过设置</span>
+            </button>
+          </div>
+        </div>
+        <div class="settings-fields">
+          <label class="settings-field" for="showSkipIntro">
+            <span>跳过开头（秒）</span>
+            <input
+              id="showSkipIntro"
+              type="number"
+              min="0"
+              max="600"
+              step="1"
+              value="${escapeAttr(skipIntroValue)}"
+              placeholder="${escapeAttr(
+                I18n.t("默认 {seconds} 秒", {
+                  seconds: defaults.defaultSkipIntroSeconds
+                })
+              )}"
+            >
+          </label>
+          <label class="settings-field" for="showSkipEnding">
+            <span>跳过结尾（秒）</span>
+            <input
+              id="showSkipEnding"
+              type="number"
+              min="0"
+              max="600"
+              step="1"
+              value="${escapeAttr(skipEndingValue)}"
+              placeholder="${escapeAttr(
+                I18n.t("默认 {seconds} 秒", {
+                  seconds: defaults.defaultSkipEndingSeconds
+                })
+              )}"
+            >
+          </label>
+        </div>
+        <p class="show-skip-effective">${escapeHtml(
+          I18n.t("当前生效：开头 {intro} 秒，结尾 {ending} 秒", {
+            ending: effectiveSkip.skipEndingSeconds,
+            intro: effectiveSkip.skipIntroSeconds
+          })
+        )}</p>
+      </section>
+
       <div class="episode-toolbar">
         <h3>分集记录</h3>
         <div class="segmented" role="group" aria-label="筛选分集记录">
-          <button class="segment${state.filter === "all" ? " is-active" : ""}" type="button" data-filter="all" aria-pressed="${state.filter === "all"}">全部</button>
-          <button class="segment${state.filter === "watching" ? " is-active" : ""}" type="button" data-filter="watching" aria-pressed="${state.filter === "watching"}">观看中</button>
-          <button class="segment${state.filter === "complete" ? " is-active" : ""}" type="button" data-filter="complete" aria-pressed="${state.filter === "complete"}">已看完</button>
+          <button class="segment${state.episodeFilter === "all" ? " is-active" : ""}" type="button" data-filter="all" aria-pressed="${state.episodeFilter === "all"}">全部</button>
+          <button class="segment${state.episodeFilter === "watching" ? " is-active" : ""}" type="button" data-filter="watching" aria-pressed="${state.episodeFilter === "watching"}">观看中</button>
+          <button class="segment${state.episodeFilter === "complete" ? " is-active" : ""}" type="button" data-filter="complete" aria-pressed="${state.episodeFilter === "complete"}">已看完</button>
         </div>
       </div>
 
@@ -1000,6 +1420,7 @@
             `
         }
       </div>
+      </div>
     `;
 
     document.title = I18n.t("{show} - 剧迹", { show: show.name });
@@ -1011,7 +1432,17 @@
     updateNetworkState();
     renderDeviceList();
     renderShows();
-    renderDetail();
+    const show = state.shows.find(
+      (item) => item.id === state.selectedShowId
+    );
+    elements.libraryDashboard.hidden = Boolean(show);
+    elements.detailPanel.hidden = !show;
+    if (show) {
+      renderDetail();
+    } else {
+      elements.detailPanel.innerHTML = "";
+      document.title = I18n.t("追剧列表 - 剧迹");
+    }
     I18n.localize(document);
   }
 
@@ -1026,15 +1457,16 @@
       }
       const response = await sendRuntime({ type: "VT_GET_LIBRARY_STATE" });
       if (!response.ok) {
-        throw new Error(response.error || I18n.t("无法读取观看记录"));
+        throw new Error(response.error || I18n.t("无法读取追剧列表"));
       }
 
-      state.shows = applyPendingPinState(
+      state.shows = applyPendingStatusState(
         Array.isArray(response.shows) ? response.shows : []
       );
       state.episodes = Array.isArray(response.episodes) ? response.episodes : [];
       state.syncIssue = response.syncIssue || null;
       state.syncState = response.syncState || null;
+      state.settings = normalizedSettings(response.settings);
       state.device = response.device || state.device;
       state.devices = Array.isArray(response.devices) ? response.devices : [];
 
@@ -1042,12 +1474,17 @@
         (show) => show.id === state.selectedShowId
       );
       if (!selectedStillExists) {
-        state.selectedShowId = state.shows[0]?.id || null;
+        if (state.selectedShowId) {
+          state.skipDrafts.delete(state.selectedShowId);
+        }
+        state.selectedShowId = null;
       }
       render();
     } catch (error) {
-      showToast(error.message || I18n.t("观看记录加载失败"), true);
-      elements.detailPanel.innerHTML = `
+      showToast(error.message || I18n.t("追剧列表加载失败"), true);
+      elements.libraryDashboard.hidden = false;
+      elements.detailPanel.hidden = true;
+      elements.showsList.innerHTML = `
         <div class="detail-empty">
           <div>
             <span class="empty-icon">${iconMarkup("film", 25)}</span>
@@ -1056,7 +1493,7 @@
           </div>
         </div>
       `;
-      I18n.localize(elements.detailPanel);
+      I18n.localize(elements.showsList);
     } finally {
       elements.refreshButton.disabled = false;
     }
@@ -1105,6 +1542,9 @@
       if (!response.ok) {
         throw new Error(response.error || I18n.t("无法打开观看页面"));
       }
+      if (response.cancelled) {
+        return;
+      }
 
       const episode = I18n.episodeLabel(
         response.episodeLabel || show.episodeLabel || "本集"
@@ -1112,6 +1552,13 @@
       if (response.resumed) {
         showToast(
           I18n.t("已从 {time} 继续播放{episode}", {
+            episode,
+            time: Core.formatTime(response.currentTime)
+          })
+        );
+      } else if (response.skippedIntro) {
+        showToast(
+          I18n.t("已跳过开头，从 {time} 开始播放{episode}", {
             episode,
             time: Core.formatTime(response.currentTime)
           })
@@ -1136,7 +1583,8 @@
         button.removeAttribute("aria-busy");
       }
       if (buttonLabel && buttonLabel.isConnected) {
-        buttonLabel.textContent = I18n.t("继续观看");
+        buttonLabel.textContent =
+          button.dataset.idleLabel || I18n.t("继续观看");
       }
     }
   }
@@ -1149,7 +1597,7 @@
         ? response.backup
         : await readBackupDirectly();
       if (!backup) {
-        throw new Error(response.error || I18n.t("无法导出备份"));
+        throw new Error(response.error || I18n.t("无法导出记录"));
       }
       const blob = new Blob([JSON.stringify(backup, null, 2)], {
         type: "application/json"
@@ -1323,51 +1771,129 @@
     );
   }
 
-  async function toggleShowPin(showId) {
-    if (state.pinPending.has(showId)) {
+  const statusUi = {
+    cold: {
+      disabled: "已移出冷宫{name}",
+      enabled: "已打入冷宫{name}",
+      error: "冷宫更新失败"
+    },
+    completed: {
+      disabled: "已取消完结{name}",
+      enabled: "已标记完结{name}",
+      error: "完结状态更新失败"
+    },
+    favorite: {
+      disabled: "已取消特别关注{name}",
+      enabled: "已加入特别关注{name}",
+      error: "特别关注更新失败"
+    }
+  };
+
+  function showStatusValue(show) {
+    if (["normal", "favorite", "cold", "completed"].includes(show.status)) {
+      return show.status;
+    }
+    if (show.completed) {
+      return "completed";
+    }
+    if (show.cold) {
+      return "cold";
+    }
+    return show.favorite ? "favorite" : "normal";
+  }
+
+  function applyShowStatus(show, nextStatus, at) {
+    const previousStatus = showStatusValue(show);
+    const changed = previousStatus !== nextStatus;
+    return {
+      ...show,
+      cold: nextStatus === "cold",
+      coldAt:
+        nextStatus === "cold"
+          ? changed
+            ? at
+            : Number(show.coldAt) || at
+          : 0,
+      completed: nextStatus === "completed",
+      completedAt:
+        nextStatus === "completed"
+          ? changed
+            ? at
+            : Number(show.completedAt) || at
+          : 0,
+      favorite: nextStatus === "favorite",
+      favoriteAt:
+        nextStatus === "favorite"
+          ? changed
+            ? at
+            : Number(show.favoriteAt) || at
+          : 0,
+      progressUpdatedAt:
+        Number(show.progressUpdatedAt) || Number(show.updatedAt) || at,
+      status: nextStatus,
+      statusUpdatedAt: changed
+        ? at
+        : Number(show.statusUpdatedAt) || at,
+      updatedAt: Math.max(at, Number(show.updatedAt) + 1)
+    };
+  }
+
+  async function updateShowStatus(showId, nextStatus, options) {
+    if (
+      state.statusPending.has(showId) ||
+      !["normal", "favorite", "cold", "completed"].includes(nextStatus)
+    ) {
       return;
     }
     const show = state.shows.find((item) => item.id === showId);
-    if (!show) {
+    if (!show || showStatusValue(show) === nextStatus) {
       return;
     }
 
-    const previousPinState = {
-      pinned: Boolean(show.pinned),
-      pinnedAt: Number(show.pinnedAt) || 0,
+    const previousStatus = {
+      cold: Boolean(show.cold),
+      coldAt: Number(show.coldAt) || 0,
+      completed: Boolean(show.completed),
+      completedAt: Number(show.completedAt) || 0,
+      favorite: Boolean(show.favorite),
+      favoriteAt: Number(show.favoriteAt) || 0,
+      progressUpdatedAt:
+        Number(show.progressUpdatedAt) || Number(show.updatedAt) || 0,
+      status: showStatusValue(show),
+      statusUpdatedAt: Number(show.statusUpdatedAt) || 0,
       updatedAt: Number(show.updatedAt) || 0
     };
-    const pinned = !show.pinned;
-    const optimisticAt = Date.now();
-    state.pinPending.add(showId);
+    const optimisticAt = Math.max(
+      Date.now(),
+      Number(show.updatedAt || 0) + 1
+    );
+    state.statusPending.set(showId, nextStatus);
     state.shows = sortShows(
       state.shows.map((item) =>
         item.id === showId
-          ? {
-              ...item,
-              pinned,
-              pinnedAt: pinned ? optimisticAt : 0,
-              updatedAt: optimisticAt
-            }
+          ? applyShowStatus(item, nextStatus, optimisticAt)
           : item
       )
     );
-    renderShows();
+    render();
 
     const response = await sendRuntime({
       id: showId,
-      pinned,
-      type: "VT_SET_SHOW_PINNED"
+      status: nextStatus,
+      type: "VT_SET_SHOW_STATUS"
     });
-    state.pinPending.delete(showId);
+    state.statusPending.delete(showId);
     if (!response.ok) {
       state.shows = sortShows(
         state.shows.map((item) =>
-          item.id === showId ? { ...item, ...previousPinState } : item
+          item.id === showId ? { ...item, ...previousStatus } : item
         )
       );
-      renderShows();
-      showToast(response.error || I18n.t("置顶失败"), true);
+      render();
+      showToast(
+        response.error || I18n.t(options.error || "操作失败"),
+        true
+      );
       return;
     }
 
@@ -1378,13 +1904,231 @@
         )
       );
     }
-    renderShows();
-    showToast(
-      I18n.t(
-        pinned ? "已置顶{name}" : "已取消置顶{name}",
+    render();
+    const undo = options.undo
+      ? {
+          label: I18n.t("撤销"),
+          onClick: () => {
+            void updateShowStatus(showId, previousStatus.status, {
+              message: I18n.t("已撤销操作")
+            });
+          }
+        }
+      : null;
+    showToast(options.message, false, undo);
+  }
+
+  function toggleShowStatus(showId, action, enabled) {
+    if (!statusUi[action]) {
+      return;
+    }
+    const show = state.shows.find((item) => item.id === showId);
+    if (!show) {
+      return;
+    }
+    const nextStatus = enabled ? action : "normal";
+    void updateShowStatus(showId, nextStatus, {
+      error: statusUi[action].error,
+      message: I18n.t(
+        enabled
+          ? statusUi[action].enabled
+          : statusUi[action].disabled,
         { name: show.name }
-      )
+      ),
+      undo:
+        enabled &&
+        showStatusValue(show) !== nextStatus &&
+        (action === "cold" || action === "completed")
+    });
+  }
+
+  function readSkipInput(input, allowBlank) {
+    const raw = String(input.value || "").trim();
+    if (!raw) {
+      if (allowBlank) {
+        return null;
+      }
+      throw new Error(I18n.t("请填写跳过时间"));
+    }
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 0 || value > 600) {
+      throw new Error(I18n.t("跳过时间需为 0 到 600 的整数"));
+    }
+    return value;
+  }
+
+  function openSettingsDialog() {
+    const settings = normalizedSettings(state.settings);
+    elements.defaultSkipIntro.value = String(
+      settings.defaultSkipIntroSeconds
     );
+    elements.defaultSkipEnding.value = String(
+      settings.defaultSkipEndingSeconds
+    );
+    elements.settingsError.hidden = true;
+    elements.settingsError.textContent = "";
+    elements.settingsDialog.showModal();
+    elements.defaultSkipIntro.focus();
+    elements.defaultSkipIntro.select();
+  }
+
+  function closeSettingsDialog() {
+    if (elements.settingsDialog.open) {
+      elements.settingsDialog.close();
+    }
+  }
+
+  async function saveSettings(event) {
+    event.preventDefault();
+    elements.settingsError.hidden = true;
+    elements.settingsError.textContent = "";
+    let defaultSkipIntroSeconds;
+    let defaultSkipEndingSeconds;
+    try {
+      defaultSkipIntroSeconds = readSkipInput(
+        elements.defaultSkipIntro,
+        false
+      );
+      defaultSkipEndingSeconds = readSkipInput(
+        elements.defaultSkipEnding,
+        false
+      );
+    } catch (error) {
+      elements.settingsError.textContent = error.message;
+      elements.settingsError.hidden = false;
+      return;
+    }
+
+    elements.saveSettingsButton.disabled = true;
+    try {
+      const response = await sendRuntime({
+        defaultSkipEndingSeconds,
+        defaultSkipIntroSeconds,
+        type: "VT_SET_SETTINGS"
+      });
+      if (!response.ok) {
+        throw new Error(response.error || I18n.t("保存设置失败"));
+      }
+      state.settings = normalizedSettings(response.settings);
+      closeSettingsDialog();
+      render();
+      showToast(I18n.t("全局设置已保存"));
+    } catch (error) {
+      elements.settingsError.textContent =
+        error.message || I18n.t("保存设置失败");
+      elements.settingsError.hidden = false;
+    } finally {
+      elements.saveSettingsButton.disabled = false;
+    }
+  }
+
+  async function saveShowSkipSettings(showId, button) {
+    const introInput = document.getElementById("showSkipIntro");
+    const endingInput = document.getElementById("showSkipEnding");
+    if (!introInput || !endingInput) {
+      return;
+    }
+    let skipIntroSeconds;
+    let skipEndingSeconds;
+    try {
+      skipIntroSeconds = readSkipInput(introInput, true);
+      skipEndingSeconds = readSkipInput(endingInput, true);
+    } catch (error) {
+      showToast(error.message, true);
+      return;
+    }
+    button.disabled = true;
+    try {
+      const response = await sendRuntime({
+        id: showId,
+        skipEndingSeconds,
+        skipIntroSeconds,
+        type: "VT_SET_SHOW_SKIP"
+      });
+      if (!response.ok) {
+        throw new Error(response.error || I18n.t("保存跳过设置失败"));
+      }
+      state.skipDrafts.delete(showId);
+      if (response.record) {
+        state.shows = sortShows(
+          state.shows.map((item) =>
+            item.id === showId
+              ? { ...item, ...response.record }
+              : item
+          )
+        );
+      }
+      render();
+      showToast(I18n.t("跳过设置已保存"));
+    } catch (error) {
+      showToast(
+        error.message || I18n.t("保存跳过设置失败"),
+        true
+      );
+    } finally {
+      if (button.isConnected) {
+        button.disabled = false;
+      }
+    }
+  }
+
+  function summarizeEndingSkip(showId) {
+    const show = state.shows.find((item) => item.id === showId);
+    const introInput = document.getElementById("showSkipIntro");
+    const endingInput = document.getElementById("showSkipEnding");
+    if (!show || !endingInput) {
+      return;
+    }
+    const candidates = getEpisodesForShow(showId)
+      .filter((episode) => {
+        const duration = Number(episode.duration) || 0;
+        const position = Number(episode.position) || 0;
+        if (duration < 300 || position <= 0) {
+          return false;
+        }
+        return (
+          Boolean(episode.completed) ||
+          position / duration >= 0.85
+        );
+      })
+      .map((episode) => {
+        const duration = Number(episode.duration) || 0;
+        const position = Number(episode.position) || 0;
+        return {
+          maxRemainder: Math.min(600, Math.round(duration * 0.15)),
+          remainder: Math.round(duration - position),
+          updatedAt: Number(episode.updatedAt) || 0
+        };
+      })
+      .filter(
+        (item) =>
+          item.remainder >= 5 &&
+          item.remainder <= item.maxRemainder
+      )
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, 12)
+      .map((item) => item.remainder);
+
+    if (!candidates.length) {
+      return;
+    }
+    candidates.sort((left, right) => left - right);
+    const middle = Math.floor(candidates.length / 2);
+    const suggested =
+      candidates.length % 2 === 1
+        ? candidates[middle]
+        : Math.round(
+            (candidates[middle - 1] + candidates[middle]) / 2
+          );
+    const value = Math.max(0, Math.min(600, suggested));
+    state.skipDrafts.set(showId, {
+      ...(state.skipDrafts.get(showId) || {}),
+      skipEndingSeconds: String(value),
+      skipIntroSeconds: introInput ? introInput.value : ""
+    });
+    endingInput.value = String(value);
+    endingInput.focus();
+    endingInput.select();
   }
 
   function closestActionTarget(event, selector) {
@@ -1481,6 +2225,31 @@
       return;
     }
 
+    const summarizeSkipButton = closestActionTarget(
+      event,
+      "[data-summarize-skip-ending]"
+    );
+    if (summarizeSkipButton) {
+      event.preventDefault();
+      summarizeEndingSkip(
+        summarizeSkipButton.dataset.summarizeSkipEnding
+      );
+      return;
+    }
+
+    const saveShowSkipButton = closestActionTarget(
+      event,
+      "[data-save-show-skip]"
+    );
+    if (saveShowSkipButton) {
+      event.preventDefault();
+      void saveShowSkipSettings(
+        saveShowSkipButton.dataset.saveShowSkip,
+        saveShowSkipButton
+      );
+      return;
+    }
+
     const deleteShowButton = closestActionTarget(event, "[data-delete-show]");
     if (deleteShowButton) {
       event.preventDefault();
@@ -1508,10 +2277,46 @@
       return;
     }
 
-    const pinShowButton = closestActionTarget(event, "[data-pin-show-id]");
-    if (pinShowButton) {
+    const statusButton = closestActionTarget(
+      event,
+      "[data-status-show-id]"
+    );
+    if (statusButton) {
       event.preventDefault();
-      void toggleShowPin(pinShowButton.dataset.pinShowId);
+      const action = statusButton.dataset.statusAction;
+      const show = state.shows.find(
+        (item) => item.id === statusButton.dataset.statusShowId
+      );
+      if (show) {
+        void toggleShowStatus(show.id, action, !show[action]);
+      }
+      return;
+    }
+
+    const closeDetailButton = closestActionTarget(
+      event,
+      "[data-close-detail]"
+    );
+    if (closeDetailButton) {
+      event.preventDefault();
+      if (state.selectedShowId) {
+        state.skipDrafts.delete(state.selectedShowId);
+      }
+      state.selectedShowId = null;
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
+
+    const categoryButton = closestActionTarget(event, "[data-category]");
+    if (categoryButton) {
+      event.preventDefault();
+      if (state.selectedShowId) {
+        state.skipDrafts.delete(state.selectedShowId);
+      }
+      state.category = categoryButton.dataset.category;
+      state.selectedShowId = null;
+      render();
       return;
     }
 
@@ -1519,50 +2324,76 @@
     if (showButton) {
       event.preventDefault();
       state.selectedShowId = showButton.dataset.showId;
-      renderShows();
-      renderDetail();
+      render();
+      window.scrollTo(0, 0);
       return;
     }
 
     const filterButton = closestActionTarget(event, "[data-filter]");
     if (filterButton) {
       event.preventDefault();
-      state.filter = filterButton.dataset.filter;
+      state.episodeFilter = filterButton.dataset.filter;
       renderDetail();
     }
   });
-
-  document.addEventListener(
-    "pointerdown",
-    (event) => {
-      if (event.target.closest?.("[data-pin-show-id]")) {
-        state.pinPointerActive = true;
-      }
-    },
-    true
-  );
-  const finishPinPointer = () => {
-    if (!state.pinPointerActive) {
-      return;
-    }
-    state.pinPointerActive = false;
-    if (state.pinRenderPending) {
-      state.pinRenderPending = false;
-      setTimeout(renderShows, 0);
-    }
-  };
-  document.addEventListener("pointerup", finishPinPointer, true);
-  document.addEventListener("pointercancel", finishPinPointer, true);
-  window.addEventListener("blur", finishPinPointer);
 
   elements.showSearch.addEventListener("input", () => {
     state.query = elements.showSearch.value;
     renderShows();
-    if (!state.shows.some((show) => show.id === state.selectedShowId)) {
-      state.selectedShowId = getVisibleShows()[0]?.id || null;
-      renderDetail();
-    }
   });
+  elements.detailPanel.addEventListener("input", (event) => {
+    const target = event.target;
+    const showId = state.selectedShowId;
+    if (
+      !showId ||
+      !target ||
+      (target.id !== "showSkipIntro" && target.id !== "showSkipEnding")
+    ) {
+      return;
+    }
+    const draft = {
+      ...(state.skipDrafts.get(showId) || {})
+    };
+    if (target.id === "showSkipIntro") {
+      draft.skipIntroSeconds = target.value;
+    } else {
+      draft.skipEndingSeconds = target.value;
+    }
+    state.skipDrafts.set(showId, draft);
+  });
+  elements.showSort.addEventListener("change", () => {
+    const nextSort = validSortModes.has(elements.showSort.value)
+      ? elements.showSort.value
+      : "lastWatched";
+    state.sort = nextSort;
+    try {
+      localStorage.setItem(SORT_STORAGE_KEY, nextSort);
+    } catch (_error) {
+      // Storage may be unavailable in file previews.
+    }
+    renderShows();
+  });
+  for (const button of elements.sortDirectionButtons) {
+    button.addEventListener("click", () => {
+      const nextDirection = button.dataset.sortDirection;
+      if (
+        (nextDirection !== "asc" && nextDirection !== "desc") ||
+        state.sortDirection === nextDirection
+      ) {
+        return;
+      }
+      state.sortDirection = nextDirection;
+      try {
+        localStorage.setItem(
+          SORT_DIRECTION_STORAGE_KEY,
+          state.sortDirection
+        );
+      } catch (_error) {
+        // Storage may be unavailable in file previews.
+      }
+      renderShows();
+    });
+  }
 
   async function runManualSync() {
     elements.refreshButton.disabled = true;
@@ -1612,6 +2443,23 @@
   elements.deleteDialog.addEventListener("click", (event) => {
     if (event.target === elements.deleteDialog) {
       closeDeleteDialog();
+    }
+  });
+  elements.settingsButton.addEventListener("click", openSettingsDialog);
+  elements.settingsForm.addEventListener("submit", (event) => {
+    void saveSettings(event);
+  });
+  elements.cancelSettingsButton.addEventListener(
+    "click",
+    closeSettingsDialog
+  );
+  elements.cancelSettingsIcon.addEventListener(
+    "click",
+    closeSettingsDialog
+  );
+  elements.settingsDialog.addEventListener("click", (event) => {
+    if (event.target === elements.settingsDialog) {
+      closeSettingsDialog();
     }
   });
 
@@ -1753,6 +2601,7 @@
           key.startsWith("vt.latest.") ||
           key.startsWith("vt.local.") ||
           key === "vt.deviceProfile.v1" ||
+          key === "vt.settings.v1" ||
           key === "vt.syncIssue"
       );
       if (!relevant) {
@@ -1766,6 +2615,7 @@
   }
 
   hydrateIcons();
+  elements.showSort.value = state.sort;
   I18n.localize(document);
   switchView(location.hash === "#devices" ? "devices" : "library", false);
   void loadLibrary();

@@ -12,7 +12,7 @@ Track episodes and watch time across streaming sites, with browser-account sync 
 
 VideoTracker is a browser extension for keeping track of episodic video progress. It automatically detects standard HTML5 video players, including players inside iframes, and records the current show title, episode, playback position, duration, and watch time.
 
-The extension popup provides separate Current Video and Tracked Shows tabs for starting or stopping tracking, searching saved shows, and syncing immediately. The full management page includes independent Watch History and Devices views with search, status filters, pinned shows, continue watching, episode and show deletion, device renaming, and JSON backup tools.
+The extension popup provides separate Current Video and Tracked Shows tabs for starting or stopping tracking, searching saved shows, and syncing immediately. The full management page includes independent Watch History and Devices views. Watch History uses a card grid with Watch History, Favorites, Completed, and Shelved categories, standalone episode details, continue watching, episode and show deletion, device renaming, and JSON backup tools. A completed show returns to Watch History automatically when a new episode is detected.
 
 Watch data is stored locally first and synchronized with Chromium browser-sync extension storage. Synchronization pulls and merges cloud data before selectively pushing newer local records, reducing the risk of overwriting newer cloud data with stale local state. A manual Sync Now action and a clear local/cloud alignment status are available in the management page.
 

@@ -161,6 +161,9 @@ async function main() {
     await page.waitForSelector(".sync-card");
     const library = await page.evaluate(() => ({
       brand: document.querySelector(".brand-group h1")?.textContent,
+      exportLabel: document
+        .querySelector("#exportButton span:last-child")
+        ?.textContent.trim(),
       heading: document.getElementById("showsTitle")?.textContent,
       languageOptions: Array.from(
         document.querySelectorAll("[data-language]"),
@@ -175,16 +178,40 @@ async function main() {
       ),
       lang: document.documentElement.lang,
       networkLabel: document.querySelector(".network-toggle-label")?.textContent,
+      settingsLabel: document
+        .getElementById("settingsButton")
+        ?.getAttribute("aria-label"),
+      sortLabel: document.getElementById("showSort")?.getAttribute("aria-label"),
+      sortOptions: Array.from(
+        document.getElementById("showSort")?.options || [],
+        (option) => option.textContent.trim()
+      ),
+      sortDirections: Array.from(
+        document.querySelectorAll("[data-sort-direction]"),
+        (button) => button.textContent.trim()
+      ),
       syncState: document.getElementById("syncStateText")?.textContent,
       topSyncPill: Boolean(document.querySelector(".app-header .sync-pill"))
     }));
     assert.equal(library.brand, "VideoTracker");
-    assert.equal(library.heading, "Tracked shows");
+    assert.equal(library.heading, "Tracking list");
+    assert.equal(library.exportLabel, "Export");
     assert.deepEqual(library.languageOptions, ["zh", "en"]);
     assert.equal(library.languageValue, "English");
     assert.equal(library.languageExpanded, "false");
     assert.equal(library.headerNetworkControl, true);
     assert.equal(library.networkLabel, "Network information");
+    assert.equal(library.settingsLabel, "Global settings");
+    assert.equal(library.sortLabel, "Sort by");
+    assert.deepEqual(library.sortOptions, [
+      "Name",
+      "Watch time",
+      "Updated time"
+    ]);
+    assert.deepEqual(library.sortDirections, [
+      "Ascending",
+      "Descending"
+    ]);
     assert.equal(library.syncState, "Local and cloud are aligned");
     assert.equal(library.lang, "en-US");
     assert.equal(library.topSyncPill, false);
@@ -271,7 +298,7 @@ async function main() {
       stored: localStorage.getItem("vt.uiLanguage")
     }));
     assert.equal(switchedLanguage.brand, "剧迹");
-    assert.equal(switchedLanguage.heading, "追踪剧集");
+    assert.equal(switchedLanguage.heading, "追剧列表");
     assert.equal(switchedLanguage.stored, "zh");
     await page.evaluate(() => localStorage.removeItem("vt.uiLanguage"));
 

@@ -15,19 +15,23 @@ A browser extension for Microsoft Edge and Google Chrome that records the curren
 - Automatically saves playback position and updates the record when the episode changes.
 - Records the highest episode ever watched for each show and displays the latest episode found on the site in both the popup and management page.
 - While the browser is running, checks tracked shows for new episodes every hour and shows a New tag plus a `NEW` badge on the extension icon.
+- Shows a Failed to get episode count marker when detection is unreliable. Visiting a tracked show's watch page automatically re-parses the rendered page to correct the latest episode without a separate check URL.
 - Treats an episode as complete after 80% of the video has played naturally, so ending credits can be skipped. Seeking directly to the end is not treated as natural completion.
 - Filters common ad overlays, short Tencent Video ads, source changes, and abnormal durations. Ad playback does not overwrite content progress.
 - The management page shows the playback position, total duration, progress, watch time, and completion status for every episode.
-- Continue Watching opens the most recent unfinished episode and resumes three seconds before the saved position. If a site blocks automatic positioning, the page still opens normally.
-- Watch History and Devices are separate management views. Language and network-information controls are available in the header.
+- The Watch button on each card opens the next episode after the last watched episode when newer episodes are available, rather than skipping ahead to the latest episode; otherwise it opens the most recent unfinished episode and resumes three seconds before the saved position. If a site blocks automatic positioning, the page still opens normally.
+- Supports skipping the opening and ending: defaults are 120 seconds for both the opening and ending. Change global defaults in Settings or override them per show; set 0 to disable. Show details can estimate the ending skip from recent episode history.
+- Tracking List and Devices are separate management views. Language and network-information controls are available in the header.
+- Tracking List uses a card grid with Tracking List, Favorites, Completed, and Shelved categories. A completed show returns to Tracking List automatically when a new episode is detected.
+- Tracking List cards can be sorted by name, watch time, or updated time in ascending or descending order. Every card shows its last watched time and updated time, and a show with all of its episode records can be deleted directly from its card.
 - Episode records store the viewing device name, browser, operating system, LAN IP, and public IP.
 - Supports Chinese and English interfaces and follows the browser language by default.
 - LAN and public IP collection is disabled by default and must be enabled explicitly from the management page header.
 - Supports manual editing of show titles, episode labels, device names, and episode detection behavior.
 - Supports deleting a complete show or an individual episode record.
-- Supports pinning frequently watched shows so they appear first in the watch-history list.
+- Supports favorites, shelving, and manual completion, with automatic reopening when a new episode appears.
 - Saves complete records locally and synchronizes them through the current browser account.
-- Pulls and merges cloud records before uploading, and only uploads newer local records to avoid replacing newer cloud data.
+- Merges playback progress separately from favorite, shelved, and completed status so progress updates and status changes from different devices do not overwrite each other.
 - Supports manual synchronization and shows whether local and cloud storage are aligned.
 - Supports JSON backup export and import.
 - When playback position regresses or an older episode is selected, the change must persist for at least one minute before it is saved, preventing player loading or automatic jumps from overwriting records.
@@ -62,16 +66,16 @@ Keep one installed copy of the extension. To update it, click Reload instead of 
 4. Click Start Tracking.
 5. The extension saves the current episode and playback position during playback.
 
-### Manage Watch History
+### Manage Tracking List
 
 1. Click the list icon in the top-right corner of the extension popup.
-2. Select a show from the left panel.
-3. Review the highest watched episode, latest episode found on the site, and each episode's playback position, total duration, progress, and viewing device.
-4. Filter records with All, Watching, and Completed.
-5. Click Continue Watching next to the show title to open the most recent unfinished episode at the saved playback position.
-6. Use the button next to an episode to open it at the saved position; use the delete button to remove that episode record.
-7. Use Delete Show to delete a complete show and all of its episode records.
-8. Use the pin button next to a show to pin or unpin it.
+2. Review the watched episode, total episodes, last watched time, and updated time on each Tracking List card.
+3. Open a card for its standalone detail view with the highest watched episode, latest episode found on the site, playback position, total duration, progress, and viewing device.
+4. Filter episode records in the detail view with All, Watching, and Completed.
+5. Use Watch on a card to continue playback, or to open the next episode when the last watched episode is complete (for example, after finishing episode 190 when episode 194 is available, it opens episode 191).
+6. Use the heart to add a show to Favorites and the cracked heart to move it to Shelved; click either again or use Undo in the toast to reverse the action.
+7. Use the circle check to mark a show Completed. Use Undo or click it again to reopen the show; a newly detected episode also reopens it automatically.
+8. Open, delete, or remove individual episode records and delete a complete show from its detail view.
 
 ### Check for New Episodes
 

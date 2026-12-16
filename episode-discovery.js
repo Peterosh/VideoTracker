@@ -61,7 +61,7 @@
       : `第 ${number} 集`;
   }
 
-  function addCandidate(candidates, value, source, confidence) {
+  function addCandidate(candidates, value, source, confidence, url) {
     const number = validEpisodeNumber(value);
     if (!number) {
       return;
@@ -70,7 +70,8 @@
       confidence: Number(confidence) || 0,
       label: episodeLabelFromNumber(number),
       number,
-      source
+      source,
+      url: String(url || "")
     });
   }
 
@@ -228,6 +229,7 @@
 
     let pathname = parsed.pathname.replace(/\/+$/, "");
     const removablePatterns = [
+      /\/x\/cover\/[^/]+\/[^/]+(?:\.html?)?$/i,
       /\/play\/\d+\/\d+(?:\.html?)?$/i,
       /\/play\/\d+(?:\.html?)?$/i,
       /\/(?:ep|episode|e)[-_]?\d+(?:\.html?)?$/i,
@@ -270,15 +272,199 @@
       if (seriesBase && !belongsToSeries) {
         continue;
       }
-      for (const number of episodeNumbersFromUrl(value)) {
+      const resolved = optionalUrl(value, currentUrl || undefined);
+      const candidateUrl =
+        resolved && /^https?:$/i.test(resolved.protocol)
+          ? resolved.href
+          : "";
+      for (const number of episodeNumbersFromUrl(candidateUrl || value)) {
         addCandidate(
           candidates,
           number,
           "url",
-          belongsToSeries ? 120 : 30
+          belongsToSeries ? 120 : 30,
+          candidateUrl
         );
       }
     }
+  }
+
+  function collectAnchorUrlCandidates(source, candidates, currentUrl) {
+    const seriesBase = seriesUrlBase(currentUrl);
+    const anchorPattern = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+    let match;
+    while ((match = anchorPattern.exec(source))) {
+      const attributes = match[1] || "";
+      const hrefMatch = attributes.match(
+        /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+      );
+      const href =
+        hrefMatch && (hrefMatch[1] || hrefMatch[2] || hrefMatch[3]);
+      const resolved = href
+        ? optionalUrl(href, currentUrl || undefined)
+        : null;
+      if (!resolved || !/^https?:$/i.test(resolved.protocol)) {
+        continue;
+      }
+
+      const belongsToSeries = urlMatchesSeries(resolved.href, seriesBase);
+      if (seriesBase && !belongsToSeries) {
+        continue;
+      }
+
+      const text = decodeHtmlEntities(
+        String(match[2] || "").replace(/<[^>]*>/g, " ")
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+      const titleMatch = attributes.match(
+        /\b(?:title|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+      );
+      const title = titleMatch ? titleMatch[1] || titleMatch[2] || "" : "";
+      const dataNumberMatch = attributes.match(
+        /\bdata-(?:num|episode|episode-number|episode_no|ep)\s*=\s*(?:"(\d{1,4})"|'(\d{1,4})'|(\d{1,4}))/i
+      );
+
+      let number = Core.parseEpisodeNumber(text);
+      if (number == null) {
+        number = Core.parseEpisodeNumber(title);
+      }
+      if (number == null && /^\d{1,4}$/.test(text)) {
+        number = Number(text);
+      }
+      if (number == null && dataNumberMatch) {
+        number = Number(
+          dataNumberMatch[1] ||
+            dataNumberMatch[2] ||
+            dataNumberMatch[3] ||
+            0
+        );
+      }
+      if (!validEpisodeNumber(number)) {
+        continue;
+      }
+
+      addCandidate(
+        candidates,
+        number,
+        "url",
+        belongsToSeries ? 130 : 50,
+        resolved.href
+      );
+    }
+  }
+
+  function deriveEpisodeUrl(
+    currentUrl,
+    currentEpisodeNumber,
+    nextEpisodeNumber
+  ) {
+    const parsed = optionalUrl(currentUrl);
+    const current = validEpisodeNumber(currentEpisodeNumber);
+    const next = validEpisodeNumber(nextEpisodeNumber);
+    if (
+      !parsed ||
+      !/^https?:$/i.test(parsed.protocol) ||
+      !current ||
+      !next ||
+      current === next
+    ) {
+      return "";
+    }
+
+    let changed = false;
+    const replaceQueryEpisode = (rawValue) => {
+      const match = String(rawValue).match(/\d{1,4}/);
+      if (!match || Number(match[0]) !== current) {
+        return rawValue;
+      }
+      changed = true;
+      return (
+        rawValue.slice(0, match.index) +
+        String(next) +
+        rawValue.slice(match.index + match[0].length)
+      );
+    };
+
+    for (const [key, rawValue] of Array.from(parsed.searchParams.entries())) {
+      if (
+        /^(?:ep|episode|episodeNo|episodeNumber|episode_num|ji)$/i.test(key)
+      ) {
+        const replaced = replaceQueryEpisode(rawValue);
+        if (replaced !== rawValue) {
+          parsed.searchParams.set(key, replaced);
+        }
+      }
+    }
+
+    const segments = parsed.pathname.split("/");
+    const markerIndex = segments.findIndex((segment) =>
+      /^(?:play|watch|episode|video)$/i.test(segment)
+    );
+    let markerTarget = -1;
+    if (markerIndex >= 0) {
+      for (let index = markerIndex + 1; index < segments.length; index += 1) {
+        const match = segments[index].match(
+          /^(?:ep)?(\d{1,4})(\.html?)?$/i
+        );
+        if (match && Number(match[1]) === current) {
+          markerTarget = index;
+        }
+      }
+    }
+
+    for (let index = 0; index < segments.length; index += 1) {
+      let segment = segments[index];
+      if (index === markerTarget) {
+        const replaced = segment.replace(/\d{1,4}/, (digits) =>
+          Number(digits) === current ? String(next) : digits
+        );
+        if (replaced !== segment) {
+          changed = true;
+          segments[index] = replaced;
+        }
+        continue;
+      }
+      segment = segments[index];
+
+      const direct = segment.match(
+        /^((?:episode|ep|e)[-_]?)(\d{1,4})(\.html?)?$/i
+      );
+      if (direct && Number(direct[2]) === current) {
+        segments[index] = `${direct[1]}${next}${direct[3] || ""}`;
+        changed = true;
+        continue;
+      }
+
+      const compound = segment.match(
+        /^(vodplay|play|video)([-_])(\d{1,4})\2(\d{1,4})(\.html?)?$/i
+      );
+      if (compound && Number(compound[4]) === current) {
+        segments[index] = `${compound[1]}${compound[2]}${compound[3]}${compound[2]}${next}${compound[5] || ""}`;
+        changed = true;
+        continue;
+      }
+
+      segments[index] = segment.replace(
+        /(^|[-_])((?:episode|ep)[-_]?)(\d{1,4})(?=[-_.]|$)/i,
+        (whole, lead, prefix, digits) => {
+          if (Number(digits) !== current) {
+            return whole;
+          }
+          changed = true;
+          return `${lead}${prefix}${next}`;
+        }
+      );
+    }
+
+    if (!changed) {
+      return "";
+    }
+    const nextPath = segments.join("/");
+    if (nextPath !== parsed.pathname) {
+      parsed.pathname = nextPath;
+    }
+    return parsed.href;
   }
 
   function extractLatestEpisode(value, options) {
@@ -291,6 +477,7 @@
     const candidates = [];
     collectTextCandidates(source, candidates);
     collectUrlCandidates(source, candidates, settings.currentUrl);
+    collectAnchorUrlCandidates(source, candidates, settings.currentUrl);
     if (!candidates.length) {
       return null;
     }
@@ -320,11 +507,13 @@
       confidence: best.confidence,
       label: best.label,
       number: best.number,
-      source: best.source
+      source: best.source,
+      url: best.url || ""
     };
   }
 
   return Object.freeze({
+    deriveEpisodeUrl,
     extractLatestEpisode
   });
 });

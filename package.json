@@ -1,10 +1,16 @@
 {
   "name": "video-tracker-extension",
-  "version": "0.10.9",
+  "version": "0.11.0",
   "private": true,
   "description": "Chromium extension for syncing episodic video progress.",
   "scripts": {
     "check": "node --check core.js && node --check background.js && node --check episode-discovery.js && node --check i18n.js && node --check device-profile.js && node --check popup.js && node --check library.js",
-    "test": "node --test tests/*.test.js"
+    "test": "npm run test:unit",
+    "test:unit": "node --test tests/*.test.js",
+    "test:browser": "node tests/library-ui-smoke.js && node tests/ui-smoke.js && node tests/i18n-smoke.js && node tests/popup-action-smoke.js && node tests/extension-smoke.js",
+    "verify": "npm run check && npm run test:unit"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.0"
   }
 }

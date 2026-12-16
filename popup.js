@@ -11,9 +11,6 @@
     editId: null,
     libraryQuery: "",
     loading: true,
-    pinPending: new Set(),
-    pinPointerActive: false,
-    pinRenderPending: false,
     records: [],
     session: null,
     snapshot: null,
@@ -529,25 +526,10 @@
     return I18n.t("尚未检查网站更新");
   }
 
-  function applyPendingPinState(records) {
-    return records.map((record) => {
-      if (!state.pinPending.has(record.id)) {
-        return record;
-      }
-      const optimistic = state.records.find((item) => item.id === record.id);
-      return optimistic
-        ? {
-            ...record,
-            pinned: optimistic.pinned,
-            pinnedAt: optimistic.pinnedAt
-          }
-        : record;
-    });
-  }
-
   function getVisibleLibraryRecords() {
     const query = Core.normalizeText(state.libraryQuery).toLocaleLowerCase();
     return state.records
+      .filter((record) => !record.completed && !record.cold)
       .filter((record) => {
         if (!query) {
           return true;
@@ -568,14 +550,14 @@
         return haystack.includes(query);
       })
       .sort((left, right) => {
-        if (Boolean(left.pinned) !== Boolean(right.pinned)) {
-          return left.pinned ? -1 : 1;
+        if (Boolean(left.favorite) !== Boolean(right.favorite)) {
+          return left.favorite ? -1 : 1;
         }
-        if (left.pinned) {
-          const pinnedOrder =
-            Number(right.pinnedAt) - Number(left.pinnedAt);
-          if (pinnedOrder !== 0) {
-            return pinnedOrder;
+        if (left.favorite) {
+          const favoriteOrder =
+            Number(right.favoriteAt) - Number(left.favoriteAt);
+          if (favoriteOrder !== 0) {
+            return favoriteOrder;
           }
         }
         return Number(right.updatedAt) - Number(left.updatedAt);
@@ -588,16 +570,14 @@
     elements.libraryCount.textContent = I18n.t("{count} 部", {
       count: visibleRecords.length
     });
-    if (state.pinPointerActive) {
-      state.pinRenderPending = true;
-      return;
-    }
     const renderSignature = JSON.stringify({
       activeId,
       query: state.libraryQuery,
       records: visibleRecords.map((record) => ({
         duration: record.duration,
         episodeLabel: record.episodeLabel,
+        favorite: Boolean(record.favorite),
+        favoriteAt: Number(record.favoriteAt) || 0,
         hasNewEpisode: Boolean(record.hasNewEpisode),
         id: record.id,
         latestCheckedAt: Number(record.latestCheckedAt) || 0,
@@ -607,9 +587,6 @@
         maxWatchedEpisodeLabel: record.maxWatchedEpisodeLabel || "",
         maxWatchedEpisodeNumber: Number(record.maxWatchedEpisodeNumber) || 0,
         name: record.name,
-        pending: state.pinPending.has(record.id),
-        pinned: Boolean(record.pinned),
-        pinnedAt: Number(record.pinnedAt) || 0,
         position: record.position,
         site: record.site,
         siteLabel: record.siteLabel
@@ -651,7 +628,6 @@
           record.episodeLabel || I18n.t("集数待识别")
         );
         const isCurrent = record.id === activeId;
-        const pinPending = state.pinPending.has(record.id);
         const highestLabel = maxWatchedLabel(record);
         const latestLabel = latestEpisodeLabel(record);
         return `
@@ -669,10 +645,19 @@
               aria-label="${escapeAttr(
                 I18n.t("打开{name}", { name: record.name })
               )}"
-              title="${escapeAttr(I18n.t("打开上次观看页面"))}"
+              title="${escapeAttr(I18n.t("继续观看"))}"
             >
               <span class="show-name-line">
                 <span class="show-name">${escapeHtml(record.name)}</span>
+                ${
+                  record.favorite
+                    ? `<span
+                        class="favorite-badge"
+                        aria-label="${escapeAttr(I18n.t("特别关注"))}"
+                        title="${escapeAttr(I18n.t("特别关注"))}"
+                      >${iconMarkup("heart", 12)}</span>`
+                    : ""
+                }
                 ${isCurrent ? "<span class=\"current-tag\">当前</span>" : ""}
               </span>
               <span class="show-meta">
@@ -696,6 +681,14 @@
                   I18n.t("最新 {episode}", { episode: latestLabel })
                 )}</span>
                 ${
+                  record.latestCheckError
+                    ? `<span
+                        class="latest-failed-tag"
+                        aria-label="${escapeAttr(I18n.t("获取集数失败"))}"
+                      >${escapeHtml(I18n.t("获取集数失败"))}</span>`
+                    : ""
+                }
+                ${
                   record.hasNewEpisode
                     ? `<span
                         class="new-episode-tag"
@@ -717,35 +710,6 @@
               title="${escapeAttr(I18n.t("编辑记录"))}"
             >
               ${iconMarkup("pencil", 16)}
-            </button>
-            <button
-              class="icon-button pin-button${record.pinned ? " is-pinned" : ""}${
-                pinPending ? " is-pending" : ""
-              }"
-              type="button"
-              data-action="pin"
-              data-id="${escapeAttr(record.id)}"
-              ${pinPending ? "disabled aria-busy=\"true\"" : ""}
-              aria-label="${escapeAttr(
-                pinPending
-                  ? I18n.t("处理中")
-                  : I18n.t(
-                      record.pinned ? "取消置顶{name}" : "置顶{name}",
-                      { name: record.name }
-                    )
-              )}"
-              aria-pressed="${Boolean(record.pinned)}"
-              title="${escapeAttr(
-                I18n.t(
-                  pinPending
-                    ? "处理中"
-                    : record.pinned
-                      ? "取消置顶"
-                      : "置顶"
-                )
-              )}"
-            >
-              ${iconMarkup(pinPending ? "loader-circle" : "pin", 16)}
             </button>
             <button
               class="icon-button is-danger"
@@ -849,9 +813,9 @@
       throw new Error(appState.error || I18n.t("无法读取追踪记录"));
     }
 
-    state.records = applyPendingPinState(
-      Array.isArray(appState.records) ? appState.records : []
-    );
+    state.records = Array.isArray(appState.records)
+      ? appState.records
+      : [];
     state.session = appState.session || null;
     state.syncIssue = appState.syncIssue || null;
     state.syncState = appState.syncState || null;
@@ -893,64 +857,6 @@
       state.syncing = false;
       updateSyncState();
     }
-  }
-
-  async function togglePin(recordId) {
-    if (state.pinPending.has(recordId)) {
-      return;
-    }
-    const record = state.records.find((item) => item.id === recordId);
-    if (!record) {
-      return;
-    }
-
-    const previousPinState = {
-      pinned: Boolean(record.pinned),
-      pinnedAt: Number(record.pinnedAt) || 0,
-      updatedAt: Number(record.updatedAt) || 0
-    };
-    const pinned = !record.pinned;
-    const optimisticAt = Date.now();
-    state.pinPending.add(recordId);
-    state.records = state.records.map((item) =>
-      item.id === recordId
-        ? {
-            ...item,
-            pinned,
-            pinnedAt: pinned ? optimisticAt : 0,
-            updatedAt: optimisticAt
-          }
-        : item
-    );
-    renderLibrary();
-
-    const response = await sendRuntime({
-      id: recordId,
-      pinned,
-      type: "VT_SET_SHOW_PINNED"
-    });
-    state.pinPending.delete(recordId);
-    if (!response.ok) {
-      state.records = state.records.map((item) =>
-        item.id === recordId ? { ...item, ...previousPinState } : item
-      );
-      renderLibrary();
-      showToast(response.error || I18n.t("置顶失败"), true);
-      return;
-    }
-
-    if (response.record) {
-      state.records = state.records.map((item) =>
-        item.id === recordId ? { ...item, ...response.record } : item
-      );
-    }
-    renderLibrary();
-    showToast(
-      I18n.t(
-        pinned ? "已置顶{name}" : "已取消置顶{name}",
-        { name: record.name }
-      )
-    );
   }
 
   async function loadInitial() {
@@ -1058,12 +964,23 @@
       if (!response.ok) {
         throw new Error(response.error || I18n.t("无法打开观看页面"));
       }
+      if (response.cancelled) {
+        window.close();
+        return;
+      }
       const episode = I18n.episodeLabel(
         response.episodeLabel || record.episodeLabel || "本集"
       );
       if (response.resumed) {
         showToast(
           I18n.t("已从 {time} 继续播放{episode}", {
+            episode,
+            time: Core.formatTime(response.currentTime)
+          })
+        );
+      } else if (response.skippedIntro) {
+        showToast(
+          I18n.t("已跳过开头，从 {time} 开始播放{episode}", {
             episode,
             time: Core.formatTime(response.currentTime)
           })
@@ -1220,8 +1137,6 @@
       await openRecord(recordId);
     } else if (action === "edit") {
       openEditDialog(recordId);
-    } else if (action === "pin") {
-      await togglePin(recordId);
     } else if (action === "delete") {
       openDeleteDialog(recordId);
     }
@@ -1241,28 +1156,6 @@
   function bindEvents() {
     document.addEventListener("click", handleClick);
     document.addEventListener("submit", handleSubmit);
-    document.addEventListener(
-      "pointerdown",
-      (event) => {
-        if (event.target.closest?.('[data-action="pin"]')) {
-          state.pinPointerActive = true;
-        }
-      },
-      true
-    );
-    const finishPinPointer = () => {
-      if (!state.pinPointerActive) {
-        return;
-      }
-      state.pinPointerActive = false;
-      if (state.pinRenderPending) {
-        state.pinRenderPending = false;
-        setTimeout(renderLibrary, 0);
-      }
-    };
-    document.addEventListener("pointerup", finishPinPointer, true);
-    document.addEventListener("pointercancel", finishPinPointer, true);
-    window.addEventListener("blur", finishPinPointer);
     elements.syncButton.addEventListener("click", () => {
       void syncNow();
     });

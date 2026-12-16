@@ -91,6 +91,7 @@ function createHarness(options) {
   const createdTabs = [];
   const updatedTabs = [];
   const seekCalls = [];
+  const cancelCalls = [];
   const fetchCalls = [];
   const badgeUpdates = [];
   const alarmCreates = [];
@@ -130,6 +131,9 @@ function createHarness(options) {
     videoSource: "https://video.example.com/content/episode.mp4",
     videoWidth: 1280
   };
+  let visitedPageSource = settings.visitedPageSource
+    ? clone(settings.visitedPageSource)
+    : null;
 
   function addListener(name) {
     return {
@@ -156,6 +160,35 @@ function createHarness(options) {
     scripting: {
       executeScript(details, callback) {
         queueMicrotask(() => {
+          if (
+            details.func &&
+            details.func.name === "readPageDiscoverySourceInMainWorld"
+          ) {
+            callback([
+              {
+                frameId: 0,
+                result: visitedPageSource
+                  ? clone(visitedPageSource)
+                  : null
+              }
+            ]);
+            return;
+          }
+          if (
+            details.func &&
+            details.func.name === "cancelPlaybackGuardInMainWorld"
+          ) {
+            cancelCalls.push({
+              tabId: details.target && details.target.tabId
+            });
+            callback([
+              {
+                frameId: 0,
+                result: { cancelled: true }
+              }
+            ]);
+            return;
+          }
           if (
             details.func &&
             details.func.name === "seekPlaybackInMainWorld"
@@ -319,6 +352,9 @@ function createHarness(options) {
     get badgeUpdates() {
       return badgeUpdates;
     },
+    get cancelCalls() {
+      return cancelCalls;
+    },
     get fetchCalls() {
       return fetchCalls;
     },
@@ -331,12 +367,20 @@ function createHarness(options) {
     get updatedTabs() {
       return updatedTabs;
     },
+    emitTabUpdated(tabId, changeInfo) {
+      if (listeners.tabUpdated) {
+        listeners.tabUpdated(tabId, changeInfo);
+      }
+    },
     send,
     setFrameResult(nextResult) {
       frameResult = clone(nextResult);
     },
     setTab(nextTab) {
       tab = clone(nextTab);
+    },
+    setVisitedPageSource(nextSource) {
+      visitedPageSource = nextSource ? clone(nextSource) : null;
     },
     syncStore
   };
@@ -435,22 +479,28 @@ test("keeps a manually corrected episode label", async () => {
   assert.equal(record.position, 900);
 });
 
-test("pins shows and preserves pin state across progress updates", async () => {
+test("stores favorite status and preserves it across progress updates", async () => {
   const harness = createHarness();
   const started = await startDefault(harness);
   const showId = started.record.id;
   const initialUpdatedAt = harness.syncStore[`vt.show.${showId}`].updatedAt;
 
-  const pinned = await harness.send(
+  const favorited = await harness.send(
     {
+      favorite: true,
       id: showId,
-      pinned: true,
-      type: "VT_SET_SHOW_PINNED"
+      type: "VT_SET_SHOW_STATUS"
     },
     {}
   );
-  assert.equal(pinned.ok, true);
-  assert.equal(harness.syncStore[`vt.show.${showId}`].pinned, true);
+  assert.equal(favorited.ok, true);
+  assert.equal(harness.syncStore[`vt.show.${showId}`].favorite, true);
+  assert.equal(harness.syncStore[`vt.show.${showId}`].cold, false);
+  assert.equal(harness.syncStore[`vt.show.${showId}`].completed, false);
+  assert.equal(harness.syncStore[`vt.show.${showId}`].status, "favorite");
+  assert.ok(harness.syncStore[`vt.show.${showId}`].favoriteAt > 0);
+  const favoriteStatusAt =
+    harness.syncStore[`vt.show.${showId}`].statusUpdatedAt;
   assert.ok(
     harness.syncStore[`vt.show.${showId}`].updatedAt > initialUpdatedAt
   );
@@ -461,33 +511,336 @@ test("pins shows and preserves pin state across progress updates", async () => {
 
   const updated = harness.syncStore[`vt.show.${showId}`];
   assert.equal(updated.position, 600);
-  assert.equal(updated.pinned, true);
+  assert.equal(updated.favorite, true);
+  assert.equal(updated.status, "favorite");
+  assert.equal(updated.statusUpdatedAt, favoriteStatusAt);
+  assert.ok(updated.progressUpdatedAt > started.record.progressUpdatedAt);
 
   await harness.send({ tabId: 7, type: "VT_STOP_TRACKING" }, {});
   harness.advanceTime(1000);
   harness.setFrameResult(defaultFrame(700, 3, updated.url));
   await startDefault(harness);
-  assert.equal(harness.syncStore[`vt.show.${showId}`].pinned, true);
+  assert.equal(harness.syncStore[`vt.show.${showId}`].favorite, true);
 
   const appState = await harness.send({ tabId: 7, type: "VT_GET_APP_STATE" }, {});
   assert.equal(appState.records[0].id, showId);
-  assert.equal(appState.records[0].pinned, true);
-  const updatedBeforeUnpin =
+  assert.equal(appState.records[0].favorite, true);
+  const updatedBeforeUnfavorite =
     harness.syncStore[`vt.show.${showId}`].updatedAt;
 
-  const unpinned = await harness.send(
+  const unfavorited = await harness.send(
     {
+      favorite: false,
       id: showId,
-      pinned: false,
-      type: "VT_SET_SHOW_PINNED"
+      type: "VT_SET_SHOW_STATUS"
     },
     {}
   );
-  assert.equal(unpinned.ok, true);
-  assert.equal(harness.syncStore[`vt.show.${showId}`].pinned, false);
-  assert.equal(harness.syncStore[`vt.show.${showId}`].pinnedAt, 0);
+  assert.equal(unfavorited.ok, true);
+  assert.equal(harness.syncStore[`vt.show.${showId}`].favorite, false);
+  assert.equal(harness.syncStore[`vt.show.${showId}`].favoriteAt, 0);
+  assert.equal(harness.syncStore[`vt.show.${showId}`].status, "normal");
   assert.ok(
-    harness.syncStore[`vt.show.${showId}`].updatedAt > updatedBeforeUnpin
+    harness.syncStore[`vt.show.${showId}`].statusUpdatedAt >
+      favoriteStatusAt
+  );
+  assert.ok(
+    harness.syncStore[`vt.show.${showId}`].updatedAt >
+      updatedBeforeUnfavorite
+  );
+});
+
+test("keeps last watched time stable across status and metadata edits", async () => {
+  const harness = createHarness();
+  const started = await startDefault(harness);
+  const showId = started.record.id;
+  const lastWatchedAt =
+    harness.syncStore[`vt.show.${showId}`].progressUpdatedAt;
+
+  harness.advanceTime(5000);
+  await harness.send(
+    {
+      favorite: true,
+      id: showId,
+      type: "VT_SET_SHOW_STATUS"
+    },
+    {}
+  );
+  assert.equal(
+    harness.syncStore[`vt.show.${showId}`].progressUpdatedAt,
+    lastWatchedAt
+  );
+  const statusUpdatedAt =
+    harness.syncStore[`vt.show.${showId}`].updatedAt;
+  assert.ok(statusUpdatedAt > lastWatchedAt);
+
+  harness.advanceTime(5000);
+  await harness.send(
+    {
+      episodeLabel: "第 4 集",
+      episodeSource: "manual",
+      id: showId,
+      name: "庆余年 第二季",
+      type: "VT_UPDATE_SHOW"
+    },
+    {}
+  );
+  assert.equal(
+    harness.syncStore[`vt.show.${showId}`].progressUpdatedAt,
+    lastWatchedAt
+  );
+  assert.equal(
+    harness.syncStore[`vt.show.${showId}`].name,
+    "庆余年 第二季"
+  );
+  const editedRecord = harness.syncStore[`vt.show.${showId}`];
+  assert.equal(editedRecord.episodeLabel, "第 4 集");
+  assert.equal(editedRecord.metadataUpdatedAt, editedRecord.updatedAt);
+  assert.ok(editedRecord.updatedAt > statusUpdatedAt);
+  assert.equal(editedRecord.progressUpdatedAt, lastWatchedAt);
+
+  const library = await harness.send(
+    { type: "VT_GET_LIBRARY_STATE" },
+    {}
+  );
+  assert.equal(library.shows[0].name, "庆余年 第二季");
+  assert.equal(library.shows[0].episodeLabel, "第 4 集");
+  assert.equal(library.shows[0].progressUpdatedAt, lastWatchedAt);
+  assert.equal(
+    library.shows[0].updatedAt,
+    editedRecord.metadataUpdatedAt
+  );
+  assert.equal(library.shows[0].version, 7);
+});
+
+test("keeps favorite, cold and completed show statuses mutually exclusive", async () => {
+  const harness = createHarness();
+  const started = await startDefault(harness);
+  const showId = started.record.id;
+
+  await harness.send(
+    {
+      favorite: true,
+      id: showId,
+      type: "VT_SET_SHOW_STATUS"
+    },
+    {}
+  );
+  await harness.send(
+    {
+      cold: true,
+      id: showId,
+      type: "VT_SET_SHOW_STATUS"
+    },
+    {}
+  );
+  let record = harness.syncStore[`vt.show.${showId}`];
+  assert.equal(record.cold, true);
+  assert.equal(record.favorite, false);
+  assert.equal(record.completed, false);
+  assert.equal(record.status, "cold");
+  assert.equal(record.favoriteAt, 0);
+
+  await harness.send(
+    {
+      completed: true,
+      id: showId,
+      type: "VT_SET_SHOW_STATUS"
+    },
+    {}
+  );
+  record = harness.syncStore[`vt.show.${showId}`];
+  assert.equal(record.completed, true);
+  assert.equal(record.cold, false);
+  assert.equal(record.favorite, false);
+  assert.equal(record.status, "completed");
+  assert.equal(record.coldAt, 0);
+  assert.ok(record.completedAt > 0);
+
+  await harness.send(
+    {
+      favorite: true,
+      id: showId,
+      type: "VT_SET_SHOW_STATUS"
+    },
+    {}
+  );
+  record = harness.syncStore[`vt.show.${showId}`];
+  assert.equal(record.favorite, true);
+  assert.equal(record.cold, false);
+  assert.equal(record.completed, false);
+  assert.equal(record.status, "favorite");
+
+  await harness.send(
+    {
+      id: showId,
+      status: "cold",
+      type: "VT_SET_SHOW_STATUS"
+    },
+    {}
+  );
+  assert.equal(harness.syncStore[`vt.show.${showId}`].status, "cold");
+  await harness.send(
+    {
+      id: showId,
+      status: "favorite",
+      type: "VT_SET_SHOW_STATUS"
+    },
+    {}
+  );
+  assert.equal(harness.syncStore[`vt.show.${showId}`].status, "favorite");
+});
+
+test("migrates legacy pinned records into favorite status", async () => {
+  const now = Date.now();
+  const showId = "show_legacy_pin";
+  const harness = createHarness({
+    syncStore: {
+      [`vt.show.${showId}`]: {
+        duration: 2700,
+        episodeCompleted: false,
+        episodeLabel: "第 3 集",
+        id: showId,
+        name: "庆余年",
+        pinned: true,
+        pinnedAt: now - 5000,
+        position: 300,
+        seriesKey: "tencent:cover:legacy",
+        site: "tencent",
+        siteLabel: "腾讯视频",
+        updatedAt: now,
+        url: "https://v.qq.com/x/cover/legacy/ep3.html",
+        version: 2
+      }
+    }
+  });
+
+  const library = await harness.send(
+    { type: "VT_GET_LIBRARY_STATE" },
+    {}
+  );
+  const show = library.shows.find((item) => item.id === showId);
+  assert.equal(show.favorite, true);
+  assert.equal(show.favoriteAt, now - 5000);
+  assert.equal(show.status, "favorite");
+  assert.equal(show.statusUpdatedAt, now - 5000);
+  assert.equal(show.progressUpdatedAt, now);
+  assert.equal(show.version, 7);
+  assert.equal("pinned" in show, false);
+});
+
+test("stores global skip defaults and per-show skip overrides", async () => {
+  const harness = createHarness();
+  const settingsResult = await harness.send(
+    {
+      defaultSkipEndingSeconds: 75,
+      defaultSkipIntroSeconds: 45,
+      type: "VT_SET_SETTINGS"
+    },
+    {}
+  );
+  assert.equal(settingsResult.ok, true);
+  assert.equal(
+    harness.syncStore["vt.settings.v1"].defaultSkipIntroSeconds,
+    45
+  );
+  assert.equal(
+    harness.localStore["vt.settings.v1"].defaultSkipEndingSeconds,
+    75
+  );
+
+  const started = await startDefault(harness);
+  const showId = started.record.id;
+  const override = await harness.send(
+    {
+      id: showId,
+      skipEndingSeconds: 20,
+      skipIntroSeconds: 12,
+      type: "VT_SET_SHOW_SKIP"
+    },
+    {}
+  );
+  assert.equal(override.ok, true);
+  const record = harness.syncStore[`vt.show.${showId}`];
+  assert.equal(record.skipIntroSeconds, 12);
+  assert.equal(record.skipEndingSeconds, 20);
+  assert.ok(record.skipUpdatedAt > 0);
+  assert.ok(record.updatedAt >= record.skipUpdatedAt);
+
+  const resetToDefaults = await harness.send(
+    {
+      id: showId,
+      skipEndingSeconds: null,
+      skipIntroSeconds: null,
+      type: "VT_SET_SHOW_SKIP"
+    },
+    {}
+  );
+  assert.equal(resetToDefaults.ok, true);
+  assert.equal(
+    harness.syncStore[`vt.show.${showId}`].skipIntroSeconds,
+    null
+  );
+  assert.equal(
+    harness.syncStore[`vt.show.${showId}`].skipEndingSeconds,
+    null
+  );
+});
+
+test("skips the configured opening when starting an episode from zero", async () => {
+  const url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const frame = defaultFrame(0, 3, url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    position: 0,
+    progress: 0
+  };
+  const harness = createHarness({
+    syncStore: {
+      "vt.settings.v1": {
+        defaultSkipEndingSeconds: 80,
+        defaultSkipIntroSeconds: 40,
+        updatedAt: 1000,
+        version: 7
+      },
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.requestedPosition, 40);
+  assert.equal(result.currentTime, 40);
+  assert.equal(result.skippedIntro, true);
+  assert.equal(result.resumed, false);
+  assert.deepEqual(harness.seekCalls[0].args, [
+    40,
+    2700,
+    80,
+    true
+  ]);
+
+  await harness.send(
+    {
+      id: record.id,
+      skipEndingSeconds: 15,
+      skipIntroSeconds: 10,
+      type: "VT_SET_SHOW_SKIP"
+    },
+    {}
+  );
+  const overridden = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+  assert.equal(overridden.requestedPosition, 10);
+  assert.equal(overridden.skippedIntro, true);
+  assert.deepEqual(
+    harness.seekCalls[harness.seekCalls.length - 1].args,
+    [10, 2700, 15, true]
   );
 });
 
@@ -716,6 +1069,30 @@ test("does not mark an episode complete after seeking to 83 percent", async () =
   assert.equal(harness.syncStore[episodeKey].completed, false);
 });
 
+test("marks an episode complete when playback reaches the ending skip window", async () => {
+  const harness = createHarness();
+  const started = await startDefault(harness);
+  const showId = started.record.id;
+
+  harness.advanceTime(16000);
+  const nearEnd = {
+    ...defaultFrame(2585, 3, started.record.url),
+    duration: 2700,
+    paused: false
+  };
+  harness.setFrameResult(nearEnd);
+  await harness.send({ tabId: 7, type: "VT_SYNC_TAB" }, {});
+
+  assert.equal(
+    harness.syncStore[`vt.show.${showId}`].episodeCompleted,
+    true
+  );
+  const episodeKey = Object.keys(harness.syncStore).find((key) =>
+    key.startsWith("vt.episode.")
+  );
+  assert.equal(harness.syncStore[episodeKey].completed, true);
+});
+
 test("stops tracking when the tab switches to another show", async () => {
   const harness = createHarness();
   await startDefault(harness);
@@ -832,10 +1209,10 @@ test("continues a tracked show from three seconds before the saved position", as
   assert.equal(result.episodeLabel, "第 3 集");
   assert.equal(harness.createdTabs.length, 1);
   assert.equal(harness.createdTabs[0].url, url);
-  assert.equal(harness.seekCalls.length, 8);
+  assert.equal(harness.seekCalls.length, 3);
   for (const call of harness.seekCalls) {
     assert.deepEqual(call, {
-      args: [597, 2700],
+      args: [597, 2700, 120, false],
       tabId: harness.createdTabs[0].id
     });
   }
@@ -931,10 +1308,12 @@ test("continues the current episode above the completion threshold", async () =>
   assert.equal(result.episodeLabel, "第 167 集");
   assert.equal(result.requestedPosition, 1223.838786);
   assert.equal(result.currentTime, 1223.838786);
-  assert.equal(harness.seekCalls.length, 8);
+  assert.equal(harness.seekCalls.length, 3);
   assert.deepEqual(harness.seekCalls[0].args, [
     1223.838786,
-    1414.942969
+    1414.942969,
+    120,
+    false
   ]);
 });
 
@@ -971,6 +1350,289 @@ test("does not seek to a saved position near the end of an episode", async () =>
   assert.equal(result.resumed, false);
   assert.equal(result.requestedPosition, 0);
   assert.equal(harness.seekCalls.length, 0);
+});
+
+test("opens a detected new episode when the last watched episode is complete", async () => {
+  const episode3Url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const episode4Url = "https://v.qq.com/x/cover/abc123/ep4.html";
+  const frame = defaultFrame(1800, 3, episode3Url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    episodeCompleted: true,
+    position: 1800,
+    progress: 66.7
+  };
+  const harness = createHarness({
+    syncStore: {
+      [`vt.latest.${record.id}`]: {
+        checkedAt: Date.now(),
+        detectedAt: Date.now(),
+        episodeLabel: "第 4 集",
+        episodeNumber: 4,
+        id: record.id,
+        showId: record.id,
+        source: "url",
+        status: "ok",
+        updatedAt: Date.now(),
+        url: episode4Url,
+        version: 3
+      },
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.allComplete, false);
+  assert.equal(result.resumed, false);
+  assert.equal(result.requestedPosition, 120);
+  assert.equal(result.currentTime, 120);
+  assert.equal(result.skippedIntro, true);
+  assert.equal(result.episodeLabel, "第 4 集");
+  assert.equal(result.url, episode4Url);
+  assert.equal(harness.createdTabs.length, 1);
+  assert.equal(harness.createdTabs[0].url, episode4Url);
+  assert.equal(harness.seekCalls.length, 3);
+  assert.deepEqual(harness.seekCalls[0].args, [120, 0, 120, true]);
+});
+
+test("opens the next episode instead of jumping to the latest available episode", async () => {
+  const episode190Url = "https://v.qq.com/x/cover/abc123/ep190.html";
+  const episode191Url = "https://v.qq.com/x/cover/abc123/ep191.html";
+  const episode194Url = "https://v.qq.com/x/cover/abc123/ep194.html";
+  const frame = defaultFrame(1800, 190, episode190Url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    episodeCompleted: true,
+    episodeLabel: "第 190 集",
+    position: 1800,
+    progress: 66.7
+  };
+  const harness = createHarness({
+    syncStore: {
+      [`vt.latest.${record.id}`]: {
+        checkedAt: Date.now(),
+        detectedAt: Date.now(),
+        episodeLabel: "第 194 集",
+        episodeNumber: 194,
+        id: record.id,
+        showId: record.id,
+        source: "url",
+        status: "ok",
+        updatedAt: Date.now(),
+        url: episode194Url,
+        version: 7
+      },
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.episodeLabel, "第 191 集");
+  assert.equal(result.url, episode191Url);
+  assert.equal(result.resumed, false);
+  assert.equal(result.requestedPosition, 120);
+  assert.equal(result.skippedIntro, true);
+  assert.equal(harness.createdTabs.length, 1);
+  assert.equal(harness.createdTabs[0].url, episode191Url);
+  assert.equal(harness.seekCalls.length, 3);
+});
+
+test("resumes an existing unfinished next-episode record", async () => {
+  const episode190Url = "https://v.qq.com/x/cover/abc123/ep190.html";
+  const episode191Url = "https://v.qq.com/x/cover/abc123/ep191.html";
+  const episode194Url = "https://v.qq.com/x/cover/abc123/ep194.html";
+  const frame = defaultFrame(1800, 190, episode190Url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    episodeCompleted: true,
+    episodeLabel: "第 190 集",
+    position: 1800,
+    progress: 66.7
+  };
+  const episode191 = {
+    completed: false,
+    duration: 2700,
+    episodeLabel: "第 191 集",
+    firstSeenAt: Date.now() - 60000,
+    id: `${record.id}.ep191`,
+    pageTitle: "庆余年 第191集",
+    position: 500,
+    progress: 18.5,
+    showId: record.id,
+    updatedAt: Date.now() - 30000,
+    url: episode191Url,
+    version: 7
+  };
+  const harness = createHarness({
+    syncStore: {
+      [`vt.episode.${episode191.id}`]: episode191,
+      [`vt.latest.${record.id}`]: {
+        checkedAt: Date.now(),
+        detectedAt: Date.now(),
+        episodeLabel: "第 194 集",
+        episodeNumber: 194,
+        id: record.id,
+        showId: record.id,
+        source: "url",
+        status: "ok",
+        updatedAt: Date.now(),
+        url: episode194Url,
+        version: 7
+      },
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.resumed, true);
+  assert.equal(result.episodeLabel, "第 191 集");
+  assert.equal(result.requestedPosition, 497);
+  assert.equal(result.url, episode191Url);
+  assert.equal(harness.createdTabs[0].url, episode191Url);
+});
+
+test("derives the new episode URL when the stored update has no playback link", async () => {
+  const episode3Url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const episode4Url = "https://v.qq.com/x/cover/abc123/ep4.html";
+  const frame = defaultFrame(1800, 3, episode3Url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    episodeCompleted: true,
+    position: 1800,
+    progress: 66.7
+  };
+  const harness = createHarness({
+    syncStore: {
+      [`vt.latest.${record.id}`]: {
+        checkedAt: Date.now(),
+        detectedAt: Date.now(),
+        episodeLabel: "第 4 集",
+        episodeNumber: 4,
+        id: record.id,
+        showId: record.id,
+        source: "latest-range",
+        status: "ok",
+        updatedAt: Date.now(),
+        version: 3
+      },
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.episodeLabel, "第 4 集");
+  assert.equal(result.url, episode4Url);
+  assert.equal(result.requestedPosition, 120);
+  assert.equal(result.skippedIntro, true);
+  assert.equal(harness.createdTabs.length, 1);
+  assert.equal(harness.createdTabs[0].url, episode4Url);
+  assert.equal(harness.seekCalls.length, 3);
+});
+
+test("looks up the new episode link when an older update state has no URL", async () => {
+  const currentUrl = "https://video.example.com/show/example/1";
+  const nextUrl = "https://video.example.com/show/example/episode-4.html";
+  const frame = defaultFrame(1800, 3, currentUrl);
+  const record = {
+    ...knownRecordForFrame(frame, "示例剧"),
+    episodeCompleted: true,
+    position: 1800,
+    progress: 66.7
+  };
+  const harness = createHarness({
+    fetchHtml: `
+      <a href="/show/example/episode-4.html">第 4 集</a>
+    `,
+    syncStore: {
+      [`vt.latest.${record.id}`]: {
+        checkedAt: Date.now(),
+        detectedAt: Date.now(),
+        episodeLabel: "第 4 集",
+        episodeNumber: 4,
+        id: record.id,
+        showId: record.id,
+        source: "latest-range",
+        status: "ok",
+        updatedAt: Date.now(),
+        version: 3
+      },
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.episodeLabel, "第 4 集");
+  assert.equal(result.url, nextUrl);
+  assert.equal(harness.createdTabs.length, 1);
+  assert.equal(harness.createdTabs[0].url, nextUrl);
+  assert.equal(harness.syncStore[`vt.latest.${record.id}`].url, nextUrl);
+});
+
+test("continues an unfinished episode even when a newer episode exists", async () => {
+  const episode3Url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const episode4Url = "https://v.qq.com/x/cover/abc123/ep4.html";
+  const frame = defaultFrame(600, 3, episode3Url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    episodeCompleted: false,
+    position: 600,
+    progress: 22.2
+  };
+  const harness = createHarness({
+    syncStore: {
+      [`vt.latest.${record.id}`]: {
+        checkedAt: Date.now(),
+        detectedAt: Date.now(),
+        episodeLabel: "第 4 集",
+        episodeNumber: 4,
+        id: record.id,
+        showId: record.id,
+        source: "url",
+        status: "ok",
+        updatedAt: Date.now(),
+        url: episode4Url,
+        version: 3
+      },
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.resumed, true);
+  assert.equal(result.episodeLabel, "第 3 集");
+  assert.equal(result.url, episode3Url);
+  assert.equal(result.reusedTab, true);
+  assert.equal(harness.createdTabs.length, 0);
 });
 
 test("reuses an already open watch tab when continuing", async () => {
@@ -1028,9 +1690,240 @@ test("keeps retrying when a player resets the restored position", async () => {
   assert.equal(result.resumed, true);
   assert.equal(result.currentTime, 597);
   assert.ok(
-    harness.seekCalls.length >= 7,
+    harness.seekCalls.length >= 5,
     "the reset position should be corrected and revalidated"
   );
+});
+
+test("does not overwrite saved progress while a player stays reset at zero", async () => {
+  const url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const frame = defaultFrame(0, 3, url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    position: 1200,
+    progress: 44.4
+  };
+  const harness = createHarness({
+    syncStore: {
+      [`vt.show.${record.id}`]: record
+    }
+  });
+  harness.setFrameResult(frame);
+
+  await harness.send({ tabId: 7, type: "VT_GET_APP_STATE" }, {});
+  const first = await harness.send(
+    { tabId: 7, type: "VT_SYNC_TAB" },
+    {}
+  );
+  assert.equal(first.written, false);
+
+  for (let index = 0; index < 3; index += 1) {
+    harness.advanceTime(31000);
+    harness.setFrameResult(defaultFrame(0, 3, url));
+    await harness.send({ tabId: 7, type: "VT_SYNC_TAB" }, {});
+  }
+
+  assert.equal(harness.syncStore[`vt.show.${record.id}`].position, 1200);
+  const session = harness.localStore["vt.activeSessions.v1"][7];
+  assert.equal(session.positionRegression.maxPosition, 0);
+  assert.equal(session.positionRegression.startPosition, 0);
+});
+
+test("cancels resume when the player reports an episode switch", async () => {
+  const url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const frame = defaultFrame(600, 3, url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    position: 600,
+    progress: 22.2
+  };
+  const harness = createHarness({
+    seekResults: [
+      { cancelled: true, found: false, seeked: false }
+    ],
+    syncStore: {
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.cancelled, true);
+  assert.equal(result.resumed, false);
+  assert.equal(result.requestedPosition, 0);
+  assert.equal(harness.seekCalls.length, 1);
+  assert.ok(harness.seekCalls.length > 0);
+  assert.ok(
+    harness.cancelCalls.some((call) => call.tabId === result.tabId)
+  );
+});
+
+test("clears playback guards after an episode click message", async () => {
+  const harness = createHarness();
+  await harness.send(
+    { type: "VT_USER_EPISODE_SWITCH" },
+    { tab: { id: 7 } }
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.ok(harness.cancelCalls.some((call) => call.tabId === 7));
+});
+
+test("switches episodes without inheriting completed state or old progress", async () => {
+  const episode3Url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const episode4Url = "https://v.qq.com/x/cover/abc123/ep4.html";
+  const episode3Frame = {
+    ...defaultFrame(1000, 3, episode3Url),
+    duration: 1200,
+    videoSource: "https://video.example.com/content/ep3.mp4"
+  };
+  const show = {
+    ...knownRecordForFrame(episode3Frame, "庆余年"),
+    duration: 1200,
+    episodeCompleted: true,
+    position: 1000,
+    progress: 83.3
+  };
+  const episode3 = {
+    completed: true,
+    duration: 1200,
+    episodeLabel: "第 3 集",
+    firstSeenAt: 800,
+    id: `${show.id}.episode3`,
+    pageTitle: "庆余年 第3集 - 腾讯视频",
+    position: 1000,
+    progress: 83.3,
+    showId: show.id,
+    updatedAt: 900,
+    url: episode3Url,
+    version: 2
+  };
+  const harness = createHarness({
+    syncStore: {
+      [`vt.episode.${episode3.id}`]: episode3,
+      [`vt.show.${show.id}`]: show
+    }
+  });
+  harness.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title: "庆余年 第3集 - 腾讯视频",
+    url: episode3Url
+  });
+  harness.setFrameResult(episode3Frame);
+  await harness.send({ tabId: 7, type: "VT_GET_APP_STATE" }, {});
+
+  harness.advanceTime(1000);
+  harness.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title: "庆余年 第4集 - 腾讯视频",
+    url: episode4Url
+  });
+  harness.setFrameResult({
+    ...defaultFrame(0, 4, episode4Url),
+    duration: 1200,
+    videoSource: "https://video.example.com/content/ep4.mp4"
+  });
+  const switched = await harness.send(
+    { tabId: 7, type: "VT_SYNC_TAB" },
+    {}
+  );
+
+  assert.equal(switched.written, true);
+  const updatedShow = harness.syncStore[`vt.show.${show.id}`];
+  assert.equal(updatedShow.episodeLabel, "第 4 集");
+  assert.equal(updatedShow.position, 0);
+  assert.equal(updatedShow.episodeCompleted, false);
+  assert.equal(updatedShow.maxWatchedEpisodeNumber, 4);
+  assert.equal(harness.syncStore[`vt.episode.${episode3.id}`].position, 1000);
+  assert.equal(harness.syncStore[`vt.episode.${episode3.id}`].completed, true);
+  const episode4Key = Object.keys(harness.syncStore).find(
+    (key) =>
+      key.startsWith("vt.episode.") &&
+      harness.syncStore[key].episodeLabel === "第 4 集"
+  );
+  assert.ok(episode4Key);
+  assert.equal(harness.syncStore[episode4Key].position, 0);
+  assert.equal(harness.syncStore[episode4Key].completed, false);
+});
+
+test("ignores a new episode label until the video data catches up", async () => {
+  const episode3Url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const episode4Url = "https://v.qq.com/x/cover/abc123/ep4.html";
+  const episode3Frame = {
+    ...defaultFrame(1000, 3, episode3Url),
+    duration: 1200,
+    videoSource: "https://video.example.com/content/ep3.mp4"
+  };
+  const show = {
+    ...knownRecordForFrame(episode3Frame, "庆余年"),
+    duration: 1200,
+    episodeCompleted: true,
+    position: 1000,
+    progress: 83.3
+  };
+  const harness = createHarness({
+    syncStore: {
+      [`vt.show.${show.id}`]: show
+    }
+  });
+  harness.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title: "庆余年 第3集 - 腾讯视频",
+    url: episode3Url
+  });
+  harness.setFrameResult(episode3Frame);
+  await harness.send({ tabId: 7, type: "VT_GET_APP_STATE" }, {});
+  await harness.send({ tabId: 7, type: "VT_SYNC_TAB" }, {});
+
+  harness.advanceTime(1000);
+  harness.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title: "庆余年 第4集 - 腾讯视频",
+    url: episode4Url
+  });
+  harness.setFrameResult({
+    ...defaultFrame(1000, 4, episode4Url),
+    duration: 1200,
+    videoSource: "https://video.example.com/content/ep3.mp4"
+  });
+  const transitional = await harness.send(
+    { tabId: 7, type: "VT_SYNC_TAB" },
+    {}
+  );
+  assert.equal(transitional.guard, "episode-transition");
+  assert.equal(
+    harness.syncStore[`vt.show.${show.id}`].episodeLabel,
+    "第 3 集"
+  );
+  assert.equal(harness.syncStore[`vt.show.${show.id}`].position, 1000);
+
+  harness.advanceTime(1000);
+  harness.setFrameResult({
+    ...defaultFrame(0, 4, episode4Url),
+    duration: 1200,
+    videoSource: "https://video.example.com/content/ep4.mp4"
+  });
+  const settled = await harness.send(
+    { tabId: 7, type: "VT_SYNC_TAB" },
+    {}
+  );
+  assert.equal(settled.written, true);
+  const updatedShow = harness.syncStore[`vt.show.${show.id}`];
+  assert.equal(updatedShow.episodeLabel, "第 4 集");
+  assert.equal(updatedShow.position, 0);
+  assert.equal(updatedShow.episodeCompleted, false);
 });
 
 test("returns per-episode history for the management page", async () => {
@@ -1144,7 +2037,7 @@ test("checks the saved show page for a newer episode in the background", async (
       <html>
         <body>
           <a>第 3 集</a>
-          <a>第 8 集</a>
+          <a href="/x/cover/abc123/ep8.html">第 8 集</a>
           <p>更新至第 8 集</p>
         </body>
       </html>
@@ -1171,6 +2064,10 @@ test("checks the saved show page for a newer episode in the background", async (
   assert.equal(latest.episodeNumber, 8);
   assert.equal(latest.status, "ok");
   assert.equal(
+    latest.url,
+    "https://v.qq.com/x/cover/abc123/ep8.html"
+  );
+  assert.equal(
     harness.badgeUpdates.at(-1).text,
     "NEW"
   );
@@ -1182,6 +2079,182 @@ test("checks the saved show page for a newer episode in the background", async (
   assert.equal(library.shows[0].maxWatchedEpisodeNumber, 3);
   assert.equal(library.shows[0].latestEpisodeNumber, 8);
   assert.equal(library.shows[0].hasNewEpisode, true);
+});
+
+test("returns a completed show to the watch list when a new episode appears", async () => {
+  let html = "<p>更新至第 3 集</p>";
+  const harness = createHarness({
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => html
+    })
+  });
+  const started = await startDefault(harness);
+  const showId = started.record.id;
+
+  await harness.send({ type: "VT_CHECK_LATEST_EPISODES" }, {});
+  await harness.send(
+    {
+      completed: true,
+      id: showId,
+      type: "VT_SET_SHOW_STATUS"
+    },
+    {}
+  );
+  assert.equal(harness.syncStore[`vt.show.${showId}`].completed, true);
+  const completedBeforeNewEpisode =
+    harness.syncStore[`vt.show.${showId}`].completedAt;
+  const progressBeforeNewEpisode =
+    harness.syncStore[`vt.show.${showId}`].progressUpdatedAt;
+
+  harness.advanceTime(1000);
+  html = "<p>更新至第 4 集</p>";
+  const result = await harness.send(
+    { type: "VT_CHECK_LATEST_EPISODES" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.updated, 1);
+  const record = harness.syncStore[`vt.show.${showId}`];
+  assert.equal(record.completed, false);
+  assert.equal(record.completedAt, 0);
+  assert.equal(record.favorite, false);
+  assert.equal(record.cold, false);
+  assert.equal(record.status, "normal");
+  assert.ok(record.statusUpdatedAt > completedBeforeNewEpisode);
+  assert.equal(record.progressUpdatedAt, progressBeforeNewEpisode);
+  assert.equal(harness.syncStore[`vt.latest.${showId}`].episodeNumber, 4);
+});
+
+test("keeps a completed show closed when the first check only confirms the watched episode", async () => {
+  const harness = createHarness({
+    fetchHtml: "<p>更新至第 3 集</p>"
+  });
+  const started = await startDefault(harness);
+  const showId = started.record.id;
+
+  await harness.send(
+    {
+      completed: true,
+      id: showId,
+      type: "VT_SET_SHOW_STATUS"
+    },
+    {}
+  );
+  const result = await harness.send(
+    { type: "VT_CHECK_LATEST_EPISODES" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.updated, 1);
+  assert.equal(harness.syncStore[`vt.show.${showId}`].completed, true);
+  assert.equal(harness.syncStore[`vt.latest.${showId}`].episodeNumber, 3);
+});
+
+test("corrects the latest episode from the rendered watch page without a check URL", async () => {
+  const harness = createHarness({
+    visitedPageSource: {
+      html: "<main><p>已更新至第 8 集</p></main>",
+      url: "https://v.qq.com/x/cover/abc123/ep3.html"
+    }
+  });
+  const started = await startDefault(harness);
+  const latest = harness.syncStore[`vt.latest.${started.record.id}`];
+
+  assert.equal(harness.fetchCalls.length, 0);
+  assert.equal(latest.episodeNumber, 8);
+  assert.equal(latest.status, "ok");
+  assert.equal(latest.confidence, 100);
+  assert.equal(latest.source, "latest-range");
+  assert.equal(latest.error, "");
+});
+
+test("uses a newly visited episode page to correct a stale higher latest value", async () => {
+  const harness = createHarness({
+    fetchHtml: "<p>更新至第 20 集</p>"
+  });
+  const started = await startDefault(harness);
+  const showId = started.record.id;
+  await harness.send({ type: "VT_CHECK_LATEST_EPISODES" }, {});
+  assert.equal(harness.syncStore[`vt.latest.${showId}`].episodeNumber, 20);
+
+  const nextUrl = "https://v.qq.com/x/cover/abc123/ep4.html";
+  harness.advanceTime(16000);
+  harness.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title: "庆余年 第4集 - 腾讯视频",
+    url: nextUrl
+  });
+  harness.setFrameResult(defaultFrame(900, 4, nextUrl));
+  harness.setVisitedPageSource({
+    html: `
+      <ul>
+        <li><a href="/x/cover/abc123/ep2.html">第 2 集</a></li>
+        <li><a href="/x/cover/abc123/ep4.html">第 4 集</a></li>
+      </ul>
+    `,
+    url: nextUrl
+  });
+
+  const result = await harness.send(
+    { tabId: 7, type: "VT_SYNC_TAB" },
+    {}
+  );
+  assert.equal(result.written, true);
+  const latest = harness.syncStore[`vt.latest.${showId}`];
+  assert.equal(latest.episodeNumber, 4);
+  assert.equal(latest.episodeLabel, "第 4 集");
+  assert.equal(latest.status, "ok");
+  assert.equal(latest.confidence, 130);
+  assert.equal(latest.source, "url");
+  assert.equal(
+    latest.url,
+    "https://v.qq.com/x/cover/abc123/ep4.html"
+  );
+});
+
+test("marks latest episode retrieval as failed when the visited page has no reliable data", async () => {
+  const harness = createHarness({
+    visitedPageSource: {
+      html: "<main><h1>视频播放页</h1><p>第 3 集</p></main>",
+      url: "https://v.qq.com/x/cover/abc123/ep3.html"
+    }
+  });
+  const started = await startDefault(harness);
+  const latest = harness.syncStore[`vt.latest.${started.record.id}`];
+
+  assert.equal(latest.episodeNumber, 0);
+  assert.equal(latest.status, "error");
+  assert.equal(latest.error, "未找到分集信息");
+  assert.equal(latest.confidence, 0);
+  const library = await harness.send(
+    { type: "VT_GET_LIBRARY_STATE" },
+    {}
+  );
+  assert.equal(library.shows[0].latestEpisodeStatus, "error");
+  assert.equal(library.shows[0].latestCheckError, "未找到分集信息");
+});
+
+test("does not accept a low-confidence fallback as the latest episode", async () => {
+  const harness = createHarness({
+    fetchHtml: "<main><h1>视频播放页</h1><p>第 3 集</p></main>"
+  });
+  const started = await startDefault(harness);
+  const result = await harness.send(
+    { type: "VT_CHECK_LATEST_EPISODES" },
+    {}
+  );
+  assert.equal(result.failed, 1);
+  assert.equal(result.updated, 0);
+  const latest = harness.syncStore[`vt.latest.${started.record.id}`];
+  assert.equal(latest.episodeNumber, 0);
+  assert.equal(latest.status, "error");
+  assert.equal(latest.error, "未找到分集信息");
 });
 
 test("detects an Omofun preview episode above the current latest episode", async () => {
@@ -1244,6 +2317,10 @@ test("detects an Omofun preview episode above the current latest episode", async
   const latest = harness.syncStore[`vt.latest.${show.id}`];
   assert.equal(latest.episodeNumber, 104);
   assert.equal(latest.episodeLabel, "第 104 集");
+  assert.equal(
+    latest.url,
+    "https://cn.211dm.com/anime/01b4f32464ea949eafbcaed8/play/1/104.html"
+  );
 });
 
 test("migrates the highest watched episode during a background update check", async () => {
@@ -1450,6 +2527,148 @@ test("pushes newer local data without overwriting newer cloud data", async () =>
     harness.syncStore[`vt.show.${olderId}`].name,
     "云端新记录"
   );
+});
+
+test("merges newer progress and newer show status independently", async () => {
+  const showId = "show_merge_fields";
+  const localRecord = {
+    ...syncRecord(showId, 3000, "本地新进度"),
+    episodeLabel: "第 4 集",
+    maxWatchedEpisodeLabel: "第 4 集",
+    maxWatchedEpisodeNumber: 4,
+    position: 900,
+    progressUpdatedAt: 3000,
+    status: "normal",
+    statusUpdatedAt: 0
+  };
+  const cloudRecord = {
+    ...syncRecord(showId, 2000, "云端旧进度"),
+    favorite: true,
+    favoriteAt: 2000,
+    position: 300,
+    progressUpdatedAt: 1000,
+    status: "favorite",
+    statusUpdatedAt: 2000
+  };
+  const harness = createHarness({
+    localStore: {
+      [`vt.local.show.${showId}`]: localRecord
+    },
+    syncStore: {
+      [`vt.show.${showId}`]: cloudRecord
+    }
+  });
+
+  const state = await harness.send({ type: "VT_SYNC_NOW" }, {});
+  assert.equal(state.status, "synced");
+  const cloudMerged = harness.syncStore[`vt.show.${showId}`];
+  const localMerged = harness.localStore[`vt.local.show.${showId}`];
+  for (const merged of [cloudMerged, localMerged]) {
+    assert.equal(merged.name, "本地新进度");
+    assert.equal(merged.position, 900);
+    assert.equal(merged.maxWatchedEpisodeNumber, 4);
+    assert.equal(merged.progressUpdatedAt, 3000);
+    assert.equal(merged.favorite, true);
+    assert.equal(merged.favoriteAt, 2000);
+    assert.equal(merged.status, "favorite");
+    assert.equal(merged.statusUpdatedAt, 2000);
+    assert.equal(merged.version, 7);
+  }
+});
+
+test("keeps an explicit unfavorite timestamp while taking newer cloud progress", async () => {
+  const showId = "show_merge_unfavorite";
+  const localRecord = {
+    ...syncRecord(showId, 2000, "本地旧进度"),
+    favorite: false,
+    favoriteAt: 0,
+    progressUpdatedAt: 1000,
+    status: "normal",
+    statusUpdatedAt: 5000
+  };
+  const cloudRecord = {
+    ...syncRecord(showId, 4000, "云端新进度"),
+    favorite: true,
+    favoriteAt: 2000,
+    position: 1200,
+    progressUpdatedAt: 4000,
+    status: "favorite",
+    statusUpdatedAt: 2000
+  };
+  const harness = createHarness({
+    localStore: {
+      [`vt.local.show.${showId}`]: localRecord
+    },
+    syncStore: {
+      [`vt.show.${showId}`]: cloudRecord
+    }
+  });
+
+  await harness.send({ type: "VT_SYNC_NOW" }, {});
+  const merged = harness.syncStore[`vt.show.${showId}`];
+  assert.equal(merged.name, "云端新进度");
+  assert.equal(merged.position, 1200);
+  assert.equal(merged.progressUpdatedAt, 4000);
+  assert.equal(merged.status, "normal");
+  assert.equal(merged.favorite, false);
+  assert.equal(merged.favoriteAt, 0);
+  assert.equal(merged.statusUpdatedAt, 5000);
+  assert.equal(
+    harness.localStore[`vt.local.show.${showId}`].position,
+    1200
+  );
+  assert.equal(
+    harness.localStore[`vt.local.show.${showId}`].status,
+    "normal"
+  );
+});
+
+test("merges manual metadata edits with newer cloud playback progress", async () => {
+  const showId = "show_merge_metadata";
+  const localRecord = {
+    ...syncRecord(showId, 5000, "手动修改的剧名"),
+    episodeLabel: "第 4 集",
+    episodeSource: "manual",
+    metadataUpdatedAt: 5000,
+    position: 300,
+    progressUpdatedAt: 1000,
+    skipEndingSeconds: 30,
+    skipIntroSeconds: 20,
+    skipUpdatedAt: 5000
+  };
+  const cloudRecord = {
+    ...syncRecord(showId, 4000, "自动识别的旧剧名"),
+    episodeLabel: "第 3 集",
+    episodeSource: "auto",
+    metadataUpdatedAt: 0,
+    position: 1200,
+    progressUpdatedAt: 4000,
+    skipEndingSeconds: 50,
+    skipIntroSeconds: 40,
+    skipUpdatedAt: 4000
+  };
+  const harness = createHarness({
+    localStore: {
+      [`vt.local.show.${showId}`]: localRecord
+    },
+    syncStore: {
+      [`vt.show.${showId}`]: cloudRecord
+    }
+  });
+
+  await harness.send({ type: "VT_SYNC_NOW" }, {});
+  const merged = harness.syncStore[`vt.show.${showId}`];
+  assert.equal(merged.name, "手动修改的剧名");
+  assert.equal(merged.episodeLabel, "第 4 集");
+  assert.equal(merged.episodeSource, "manual");
+  assert.equal(merged.position, 1200);
+  assert.equal(merged.progressUpdatedAt, 4000);
+  assert.equal(merged.metadataUpdatedAt, 5000);
+  assert.equal(merged.skipIntroSeconds, 20);
+  assert.equal(merged.skipEndingSeconds, 30);
+  assert.equal(merged.skipUpdatedAt, 5000);
+  assert.equal(merged.updatedAt, 5000);
+  assert.equal(merged.version, 7);
 });
 
 test("lists devices and supports renaming local or remote devices", async () => {

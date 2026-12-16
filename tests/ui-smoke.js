@@ -44,6 +44,8 @@ function popupMockConfig() {
     episodeCompleted: false,
     episodeLabel: "第 4 集",
     episodeSource: "auto",
+    favorite: true,
+    favoriteAt: Date.now() - 12 * 60 * 60 * 1000,
     id: "show_second",
     name: "漫长的季节",
     pageTitle: "漫长的季节 第4集",
@@ -179,29 +181,6 @@ async function main() {
               return;
             }
 
-            if (message.type === "VT_SET_SHOW_PINNED") {
-              setTimeout(() => {
-                let updatedRecord = null;
-                records = records.map((record) => {
-                  if (record.id !== message.id) {
-                    return record;
-                  }
-                  updatedRecord = {
-                    ...record,
-                    pinned: message.pinned,
-                    pinnedAt: message.pinned ? Date.now() : 0
-                  };
-                  return updatedRecord;
-                });
-                callback({
-                  deferredSync: false,
-                  ok: true,
-                  record: updatedRecord
-                });
-              }, 300);
-              return;
-            }
-
             if (message.type === "VT_SYNC_NOW") {
               window.__syncCalls = Number(window.__syncCalls || 0) + 1;
               callback({
@@ -315,70 +294,19 @@ async function main() {
     assert.equal(await page.locator(".show-row").count(), 1);
     await page.fill("#librarySearch", "");
 
-    const pinSecond = page.locator(
-      '.show-row [data-action="pin"][data-id="show_second"]'
-    );
-    const pinSecondBox = await pinSecond.boundingBox();
-    await page.mouse.move(
-      pinSecondBox.x + pinSecondBox.width / 2,
-      pinSecondBox.y + pinSecondBox.height / 2
-    );
-    await page.mouse.down();
-    await page.evaluate(() => {
-      window.__emitStorageChange(
-        {
-          "vt.show.show_second": {
-            newValue: { id: "show_second", pinned: false }
-          }
-        },
-        "sync"
-      );
-    });
-    await page.waitForTimeout(220);
-    await page.mouse.up();
-    const optimisticPin = await page.evaluate(() => ({
+    const libraryState = await page.evaluate(() => ({
+      favoriteBadges: document.querySelectorAll(".favorite-badge").length,
       firstId: document.querySelector(".show-row:first-child .show-main")
         ?.dataset.id,
-      pending: document
-        .querySelector('.show-row:first-child [data-action="pin"]')
-        ?.getAttribute("aria-busy")
+      pinButtons: document.querySelectorAll('[data-action="pin"]').length
     }));
-    assert.equal(optimisticPin.firstId, "show_second");
-    assert.equal(optimisticPin.pending, "true");
-    await page.waitForFunction(
-      () =>
-        document.querySelector(
-          '.show-row:first-child .show-main[data-id="show_second"]'
-        ) !== null
-    );
-    const pinnedRow = await page.evaluate(() => ({
-      id: document.querySelector(".show-row:first-child .show-main")?.dataset.id,
-      pressed: document
-        .querySelector('.show-row:first-child [data-action="pin"]')
-        ?.getAttribute("aria-pressed")
-    }));
-    assert.equal(pinnedRow.id, "show_second");
-    assert.equal(pinnedRow.pressed, "true");
+    assert.equal(libraryState.firstId, "show_second");
+    assert.equal(libraryState.favoriteBadges, 1);
+    assert.equal(libraryState.pinButtons, 0);
     await page.screenshot({
       fullPage: false,
       path: path.join(artifactsDirectory, "popup-library.png")
     });
-    await page.waitForFunction(
-      () => !document.querySelector('[data-action="pin"][data-id="show_second"]')
-        ?.disabled
-    );
-    await page.click(
-      '.show-row [data-action="pin"][data-id="show_second"]'
-    );
-    await page.waitForFunction(
-      () => {
-        const button = document.querySelector(
-          '[data-action="pin"][data-id="show_second"]'
-        );
-        return button && !button.disabled &&
-          button.getAttribute("aria-pressed") === "false";
-      }
-    );
 
     const fixedWidth = await page.evaluate(() => ({
       body: document.body.getBoundingClientRect().width,
