@@ -187,6 +187,15 @@ function createFixtureServer() {
         return;
       }
 
+      if (request.url === "/prompt") {
+        response.writeHead(200, {
+          "Cache-Control": "no-store",
+          "Content-Type": "text/html; charset=utf-8"
+        });
+        response.end("<!doctype html><html><body><h1>Prompt test</h1></body></html>");
+        return;
+      }
+
       response.writeHead(200, {
         "Cache-Control": "no-store",
         "Content-Type": "text/html; charset=utf-8"
@@ -459,6 +468,18 @@ async function main() {
     assert.equal(cardState.showName, "庆余年");
     assert.match(cardState.progress, /看到 第 12 集/);
     assert.equal(cardState.statusButtons, 3);
+    const idleMutations = await libraryPage.evaluate(async () => {
+      let mutations = 0;
+      const deviceList = document.getElementById("deviceList");
+      const observer = new MutationObserver((records) => {
+        mutations += records.length;
+      });
+      observer.observe(deviceList, { childList: true, subtree: true });
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      observer.disconnect();
+      return mutations;
+    });
+    assert.equal(idleMutations, 0);
 
     const libraryResumePagePromise = context.waitForEvent("page", {
       timeout: 15000
@@ -583,6 +604,144 @@ async function main() {
       recordKey
     );
     assert.equal(unfavoritedRecord.favorite, false);
+
+    const promptPage = await context.newPage();
+    const promptPageUrl = new URL("/prompt", fixture.url).href;
+    await promptPage.goto(promptPageUrl, { waitUntil: "load" });
+    const promptTabId = await worker.evaluate(
+      async (pageUrl) => {
+        const tabs = await chrome.tabs.query({});
+        return tabs.find((tab) => tab.url === pageUrl)?.id || null;
+      },
+      promptPageUrl
+    );
+    assert.ok(promptTabId);
+    await promptPage.bringToFront();
+    await promptPage.evaluate(() => {
+      let currentTime = 0;
+      const host = document.createElement("fake-iframe-video");
+      Object.defineProperties(host, {
+        currentSrc: { get: () => "" },
+        currentTime: {
+          get: () => currentTime,
+          set: (value) => {
+            currentTime = Number(value) || 0;
+          }
+        },
+        duration: { get: () => 1243.12 },
+        ended: { get: () => false },
+        paused: { get: () => false },
+        readyState: { get: () => 4 },
+        src: { get: () => "" },
+        videoHeight: { get: () => 720 },
+        videoWidth: { get: () => 1280 }
+      });
+      host.style.cssText =
+        "position:fixed;left:0;top:0;width:640px;height:360px;display:block;visibility:visible;";
+      document.body.appendChild(host);
+    });
+    const fakeVideoSnapshot = await worker.evaluate(
+      async (tabId) => await getTabSnapshot(tabId, { fresh: true }),
+      promptTabId
+    );
+    assert.equal(fakeVideoSnapshot.hasVideo, true);
+    assert.equal(fakeVideoSnapshot.canTrack, true);
+    assert.equal(fakeVideoSnapshot.duration, 1243.12);
+    const fakeVideoSeek = await worker.evaluate(
+      async (tabId) => {
+        const results = await chrome.scripting.executeScript({
+          args: [120, 1243.12, 0, true],
+          func: seekPlaybackInMainWorld,
+          target: { allFrames: true, tabId },
+          world: "MAIN"
+        });
+        return results
+          .map((item) => item.result)
+          .find((result) => result && result.found && result.seeked);
+      },
+      promptTabId
+    );
+    assert.equal(fakeVideoSeek.currentTime, 120);
+    assert.equal(
+      await promptPage.evaluate(
+        () => document.querySelector("fake-iframe-video").currentTime
+      ),
+      120
+    );
+    await promptPage.evaluate(() => {
+      document.querySelector("fake-iframe-video")?.remove();
+    });
+    const cancelledPrompt = worker.evaluate(
+      async (tabId) => {
+        const started = Date.now();
+        const results = await chrome.scripting.executeScript({
+          args: [
+            {
+              cancelLabel: "取消",
+              id: "smoke-cancel",
+              seconds: 1,
+              template: "{seconds} 秒后跳过开头"
+            }
+          ],
+          func: confirmSkipCountdownInMainWorld,
+          target: { frameIds: [0], tabId },
+          world: "MAIN"
+        });
+        return {
+          elapsed: Date.now() - started,
+          result: results[0]?.result
+        };
+      },
+      promptTabId
+    );
+    await promptPage.waitForSelector("#video-tracker-skip-prompt");
+    assert.match(
+      await promptPage.locator("#video-tracker-skip-prompt").textContent(),
+      /1 秒后跳过开头/
+    );
+    await promptPage.click("#video-tracker-skip-prompt button");
+    const cancelledPromptResult = await cancelledPrompt;
+    assert.equal(cancelledPromptResult.result.confirmed, false);
+    assert.equal(cancelledPromptResult.result.cancelled, true);
+    assert.ok(cancelledPromptResult.elapsed < 900);
+    assert.equal(
+      await promptPage.locator("#video-tracker-skip-prompt").count(),
+      0
+    );
+
+    const confirmedPrompt = worker.evaluate(
+      async (tabId) => {
+        const started = Date.now();
+        const results = await chrome.scripting.executeScript({
+          args: [
+            {
+              cancelLabel: "取消",
+              id: "smoke-confirm",
+              seconds: 1,
+              template: "{seconds} 秒后跳过结尾"
+            }
+          ],
+          func: confirmSkipCountdownInMainWorld,
+          target: { frameIds: [0], tabId },
+          world: "MAIN"
+        });
+        return {
+          elapsed: Date.now() - started,
+          result: results[0]?.result
+        };
+      },
+      promptTabId
+    );
+    await promptPage.waitForSelector("#video-tracker-skip-prompt");
+    const confirmedPromptResult = await confirmedPrompt;
+    assert.equal(confirmedPromptResult.result.confirmed, true);
+    assert.equal(confirmedPromptResult.result.cancelled, false);
+    assert.ok(confirmedPromptResult.elapsed >= 900);
+    assert.equal(
+      await promptPage.locator("#video-tracker-skip-prompt").count(),
+      0
+    );
+    await promptPage.close();
 
     console.log(
       JSON.stringify(

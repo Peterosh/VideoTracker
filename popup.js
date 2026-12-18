@@ -985,6 +985,8 @@
             time: Core.formatTime(response.currentTime)
           })
         );
+      } else if (response.skipCancelled) {
+        showToast(I18n.t("已取消跳过开头"));
       } else if (Number(response.requestedPosition) > 0) {
         showToast(
           I18n.t("{episode}已打开，网站暂不支持自动定位", {

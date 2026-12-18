@@ -70,8 +70,14 @@ function createGuardEnvironment() {
     activeElements: [],
     body: { nodeName: "BODY" },
     documentElement: { nodeName: "HTML" },
+    getElementById() {
+      return null;
+    },
+    querySelector() {
+      return null;
+    },
     querySelectorAll(selector) {
-      if (selector === "video") {
+      if (selector === "video, fake-iframe-video, fake-video") {
         return this.videos;
       }
       if (selector === "*") {
@@ -191,6 +197,7 @@ function createGuardEnvironment() {
     importScripts() {},
     location,
     MutationObserver: FakeMutationObserver,
+    navigator: {},
     queueMicrotask,
     self: {
       VideoTrackerCore: Core,
@@ -216,7 +223,7 @@ function createGuardEnvironment() {
   );
   vm.runInContext(source, context, { filename: "background.js" });
   const api = vm.runInContext(
-    "({ cancelPlaybackGuardInMainWorld, seekPlaybackInMainWorld })",
+    "({ cancelPlaybackGuardInMainWorld, inspectFrameInMainWorld, seekPlaybackInMainWorld })",
     context
   );
   return {
@@ -432,4 +439,132 @@ test("does not skip the opening of a clip shorter than the intro setting", () =>
 
   assert.equal(result.shortIntroSkipped, true);
   assert.equal(video.currentTime, 0);
+});
+
+test("seeks Tencent fake video elements through the media API", () => {
+  const environment = createGuardEnvironment();
+  const video = createVideo("", 1243.12);
+  environment.document.videos = [video];
+  const result = environment.api.seekPlaybackInMainWorld(
+    120,
+    1243.12,
+    0,
+    true
+  );
+
+  assert.equal(result.found, true);
+  assert.equal(result.seeked, true);
+  assert.equal(video.currentTime, 120);
+});
+
+test("prefers the main Tencent fake player over an autoplay preview", () => {
+  const environment = createGuardEnvironment();
+  const mainContainer = {
+    className: "txp_videos_container",
+    getAttribute: () => null,
+    id: "",
+    parentElement: {
+      className: "main-player-container",
+      getAttribute: () => null,
+      id: "main-player",
+      parentElement: environment.document.body,
+      querySelectorAll: () => []
+    },
+    querySelectorAll: () => []
+  };
+  const previewContainer = {
+    className: "preview-player",
+    getAttribute: () => null,
+    id: "",
+    parentElement: environment.document.body,
+    querySelectorAll: () => []
+  };
+  const mainVideo = createVideo("", 1243.12);
+  mainVideo.parentElement = mainContainer;
+  mainVideo.paused = true;
+  mainVideo.getBoundingClientRect = () => ({
+    height: 485,
+    left: 0,
+    top: 0,
+    width: 863
+  });
+  const previewVideo = createVideo("", 30.12);
+  previewVideo.parentElement = previewContainer;
+  previewVideo.currentTime = 5;
+  previewVideo.getBoundingClientRect = () => ({
+    height: 216,
+    left: 913,
+    top: 624,
+    width: 384
+  });
+  environment.document.videos = [previewVideo, mainVideo];
+
+  const result = environment.api.inspectFrameInMainWorld();
+
+  assert.equal(result.hasVideo, true);
+  assert.equal(result.duration, 1243.12);
+  assert.equal(result.currentTime, 0);
+  assert.equal(result.paused, true);
+});
+
+test("reads Bilibili episode and season metadata from the player page", () => {
+  const environment = createGuardEnvironment();
+  environment.location.href =
+    "https://www.bilibili.com/bangumi/play/ss34430";
+  environment.location.hostname = "www.bilibili.com";
+  environment.document.title =
+    "咒术回战-番剧-全集-高清正版在线观看-bilibili-哔哩哔哩";
+  environment.document.activeElements = [
+    {
+      getClientRects: () => [{}],
+      textContent: "第1话 两面宿傩"
+    }
+  ];
+  environment.document.getElementById = (id) =>
+    id === "__NEXT_DATA__"
+      ? {
+          textContent: JSON.stringify({
+            props: {
+              pageProps: {
+                dehydratedState: {
+                  queries: [
+                    {
+                      state: {
+                        data: {
+                          episodes: [{ id: 1 }, { id: 2 }],
+                          season_id: 34430,
+                          season_title: "咒术回战",
+                          seasons: [
+                            {
+                              season_id: 34430,
+                              season_title: "第一季"
+                            },
+                            {
+                              season_id: 45574,
+                              season_title: "第二季"
+                            }
+                          ],
+                          title: "咒术回战"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          })
+        }
+      : null;
+  const video = createVideo("", 1434.88);
+  environment.document.videos = [video];
+
+  const result = environment.api.inspectFrameInMainWorld();
+
+  assert.equal(result.hasVideo, true);
+  assert.equal(result.activeEpisodeText, "第1话 两面宿傩");
+  assert.equal(result.seasonId, "ss34430");
+  assert.equal(result.seasonLabel, "第一季");
+  assert.equal(result.seasonSeriesTitle, "咒术回战");
+  assert.equal(result.seasonCount, 2);
+  assert.equal(result.seasonEpisodeCount, 2);
 });

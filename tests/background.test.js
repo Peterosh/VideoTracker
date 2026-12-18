@@ -91,6 +91,13 @@ function createHarness(options) {
   const createdTabs = [];
   const updatedTabs = [];
   const seekCalls = [];
+  const skipConfirmationCalls = [];
+  const endingSkipCalls = [];
+  const skipConfirmationResults = Array.isArray(
+    settings.skipConfirmationResults
+  )
+    ? clone(settings.skipConfirmationResults)
+    : [];
   const cancelCalls = [];
   const fetchCalls = [];
   const badgeUpdates = [];
@@ -185,6 +192,52 @@ function createHarness(options) {
               {
                 frameId: 0,
                 result: { cancelled: true }
+              }
+            ]);
+            return;
+          }
+          if (
+            details.func &&
+            details.func.name === "confirmSkipCountdownInMainWorld"
+          ) {
+            const payload =
+              (details.args && details.args[0]) || {};
+            const configured = skipConfirmationResults.length
+              ? skipConfirmationResults.shift()
+              : true;
+            const confirmed =
+              typeof configured === "boolean"
+                ? configured
+                : configured && typeof configured === "object"
+                  ? Boolean(configured.confirmed)
+                  : true;
+            const result =
+              configured && typeof configured === "object"
+                ? { ...clone(configured), id: payload.id }
+                : {
+                    cancelled: !confirmed,
+                    confirmed,
+                    id: payload.id
+                  };
+            skipConfirmationCalls.push({
+              args: clone(details.args || []),
+              tabId: details.target && details.target.tabId
+            });
+            callback([{ frameId: 0, result }]);
+            return;
+          }
+          if (
+            details.func &&
+            details.func.name === "skipPlaybackEndingInMainWorld"
+          ) {
+            endingSkipCalls.push({
+              args: clone(details.args || []),
+              tabId: details.target && details.target.tabId
+            });
+            callback([
+              {
+                frameId: 0,
+                result: { skipped: true }
               }
             ]);
             return;
@@ -361,8 +414,14 @@ function createHarness(options) {
     get localStore() {
       return localStore;
     },
+    get endingSkipCalls() {
+      return endingSkipCalls;
+    },
     get seekCalls() {
       return seekCalls;
+    },
+    get skipConfirmationCalls() {
+      return skipConfirmationCalls;
     },
     get updatedTabs() {
       return updatedTabs;
@@ -422,6 +481,61 @@ async function startDefault(harness, episodeSource) {
   );
 }
 
+function bilibiliSeasonHtml(
+  seasonId,
+  episodeCount,
+  title,
+  includeEpisodes
+) {
+  const baseId = seasonId === 45574 ? 811000 : 341309;
+  const episodes = Array.from(
+    { length: episodeCount },
+    (_value, index) => ({
+      ep_id: baseId + index,
+      id: baseId + index,
+      link: `https://www.bilibili.com/bangumi/play/ep${baseId + index}`,
+      long_title: `第${index + 1}话标题`,
+      show_title: `第${index + 1}话 标题${index + 1}`,
+      title: String(index + 1)
+    })
+  );
+  const data = {
+    season_id: seasonId,
+    season_title: title,
+    seasons: [
+      { season_id: 34430, season_title: "第一季" },
+      { season_id: 45574, season_title: "第二季" }
+    ],
+    title
+  };
+  if (includeEpisodes) {
+    data.episodes = episodes;
+  } else {
+    data.total = episodeCount;
+    data.new_ep = {
+      desc: `已完结, 全${episodeCount}话`,
+      id:
+        seasonId === 34430 && episodeCount === 24
+          ? 395180
+          : seasonId === 45574 && episodeCount === 23
+            ? 811399
+            : baseId + episodeCount - 1,
+      title: String(episodeCount)
+    };
+  }
+  return `<html><head><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(
+    {
+      props: {
+        pageProps: {
+          dehydratedState: {
+            queries: [{ state: { data } }]
+          }
+        }
+      }
+    }
+  )}</script></head><body><p>相关推荐 全102话</p></body></html>`;
+}
+
 test("starts tracking from an iframe video result", async () => {
   const harness = createHarness();
   const result = await startDefault(harness);
@@ -433,6 +547,123 @@ test("starts tracking from an iframe video result", async () => {
   assert.equal(record.episodeLabel, "第 3 集");
   assert.equal(record.position, 300);
   assert.ok(harness.localStore["vt.activeSessions.v1"][7]);
+});
+
+test("detects Bilibili episode and season metadata from the player page", async () => {
+  const url = "https://www.bilibili.com/bangumi/play/ep341309";
+  const frame = {
+    ...defaultFrame(300, 1, url),
+    activeEpisodeText: "第1话 两面宿傩",
+    frameTitle: "第1话 两面宿傩",
+    heading: "",
+    ogTitle: "咒术回战",
+    seasonCount: 4,
+    seasonEpisodeCount: 24,
+    seasonId: "ss34430",
+    seasonLabel: "第一季",
+    seasonSeriesTitle: "咒术回战"
+  };
+  const harness = createHarness();
+  harness.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title:
+      "咒术回战-番剧-全集-高清正版在线观看-bilibili-哔哩哔哩",
+    url
+  });
+  harness.setFrameResult(frame);
+
+  const snapshot = await harness.send(
+    { tabId: 7, type: "VT_GET_SNAPSHOT" },
+    {}
+  );
+  assert.equal(snapshot.title, "咒术回战 第一季");
+  assert.equal(snapshot.episodeLabel, "第 1 集");
+  assert.equal(snapshot.seasonId, "ss34430");
+  assert.equal(snapshot.seasonLabel, "第一季");
+  assert.equal(snapshot.seriesKey, "bilibili:ss34430");
+
+  const seasonTwo = createHarness();
+  const seasonTwoUrl =
+    "https://www.bilibili.com/bangumi/play/ss45574";
+  seasonTwo.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title:
+      "咒术回战 第二季-番剧-全集-高清正版在线观看-bilibili-哔哩哔哩",
+    url: seasonTwoUrl
+  });
+  seasonTwo.setFrameResult({
+    ...frame,
+    ogTitle: "咒术回战 第二季",
+    seasonId: "ss45574",
+    seasonLabel: "第二季",
+    seasonSeriesTitle: "咒术回战 第二季",
+    url: seasonTwoUrl
+  });
+  const secondSnapshot = await seasonTwo.send(
+    { tabId: 7, type: "VT_GET_SNAPSHOT" },
+    {}
+  );
+  assert.equal(secondSnapshot.title, "咒术回战 第二季");
+  assert.equal(secondSnapshot.seriesKey, "bilibili:ss45574");
+});
+
+test("stores Bilibili season metadata and latest episode count", async () => {
+  const url = "https://www.bilibili.com/bangumi/play/ss34430";
+  const html = bilibiliSeasonHtml(34430, 24, "咒术回战", false);
+  const frame = {
+    ...defaultFrame(300, 1, url),
+    activeEpisodeText: "第1话 两面宿傩",
+    duration: 1434.88,
+    frameTitle: "第1话 两面宿傩",
+    heading: "",
+    ogTitle: "咒术回战",
+    seasonCount: 2,
+    seasonEpisodeCount: 24,
+    seasonId: "ss34430",
+    seasonLabel: "第一季",
+    seasonSeriesTitle: "咒术回战"
+  };
+  const harness = createHarness({
+    fetchHtml: html,
+    visitedPageSource: { html, url }
+  });
+  harness.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title:
+      "咒术回战-番剧-全集-高清正版在线观看-bilibili-哔哩哔哩",
+    url
+  });
+  harness.setFrameResult(frame);
+
+  const started = await harness.send(
+    {
+      episodeLabel: "第 1 集",
+      episodeSource: "auto",
+      name: "咒术回战 第一季",
+      tabId: 7,
+      type: "VT_START_TRACKING"
+    },
+    {}
+  );
+
+  assert.equal(started.ok, true);
+  assert.equal(started.record.name, "咒术回战 第一季");
+  assert.equal(started.record.episodeLabel, "第 1 集");
+  assert.equal(started.record.seriesKey, "bilibili:ss34430");
+  const latest =
+    harness.syncStore[`vt.latest.${started.record.id}`];
+  assert.equal(latest.episodeNumber, 24);
+  assert.equal(latest.episodeLabel, "第 24 集");
+  assert.equal(
+    latest.url,
+    "https://www.bilibili.com/bangumi/play/ep395180"
+  );
 });
 
 test("updates episode and position by re-injecting all frames", async () => {
@@ -819,7 +1050,7 @@ test("skips the configured opening when starting an episode from zero", async ()
   assert.deepEqual(harness.seekCalls[0].args, [
     40,
     2700,
-    80,
+    0,
     true
   ]);
 
@@ -840,8 +1071,39 @@ test("skips the configured opening when starting an episode from zero", async ()
   assert.equal(overridden.skippedIntro, true);
   assert.deepEqual(
     harness.seekCalls[harness.seekCalls.length - 1].args,
-    [10, 2700, 15, true]
+    [10, 2700, 0, true]
   );
+});
+
+test("prompts before skipping the opening and leaves playback alone when cancelled", async () => {
+  const url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const frame = defaultFrame(0, 3, url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    position: 0,
+    progress: 0
+  };
+  const harness = createHarness({
+    skipConfirmationResults: [false],
+    syncStore: {
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.skippedIntro, false);
+  assert.equal(result.skipCancelled, true);
+  assert.equal(result.requestedPosition, 0);
+  assert.equal(harness.seekCalls.length, 0);
+  assert.equal(harness.skipConfirmationCalls.length, 1);
+  const prompt = harness.skipConfirmationCalls[0].args[0];
+  assert.equal(prompt.seconds, 5);
+  assert.equal(prompt.template, "{seconds} 秒后跳过开头");
 });
 
 test("ignores explicit advertisement signals without changing progress", async () => {
@@ -1093,6 +1355,41 @@ test("marks an episode complete when playback reaches the ending skip window", a
   assert.equal(harness.syncStore[episodeKey].completed, true);
 });
 
+test("prompts before skipping the ending and stays dismissed after cancellation", async () => {
+  const harness = createHarness({
+    skipConfirmationResults: [false]
+  });
+  const started = await startDefault(harness);
+  const showId = started.record.id;
+
+  harness.advanceTime(16000);
+  harness.setFrameResult({
+    ...defaultFrame(2585, 3, started.record.url),
+    duration: 2700,
+    paused: false
+  });
+  await harness.send({ tabId: 7, type: "VT_SYNC_TAB" }, {});
+
+  assert.equal(harness.skipConfirmationCalls.length, 1);
+  assert.equal(harness.endingSkipCalls.length, 0);
+  assert.equal(
+    harness.syncStore[`vt.show.${showId}`].episodeCompleted,
+    false
+  );
+  const prompt = harness.skipConfirmationCalls[0].args[0];
+  assert.equal(prompt.seconds, 5);
+  assert.equal(prompt.template, "{seconds} 秒后跳过结尾");
+
+  harness.advanceTime(1000);
+  await harness.send({ tabId: 7, type: "VT_SYNC_TAB" }, {});
+  assert.equal(harness.skipConfirmationCalls.length, 1);
+  assert.equal(harness.endingSkipCalls.length, 0);
+  assert.equal(
+    harness.syncStore[`vt.show.${showId}`].episodeCompleted,
+    false
+  );
+});
+
 test("stops tracking when the tab switches to another show", async () => {
   const harness = createHarness();
   await startDefault(harness);
@@ -1212,10 +1509,39 @@ test("continues a tracked show from three seconds before the saved position", as
   assert.equal(harness.seekCalls.length, 3);
   for (const call of harness.seekCalls) {
     assert.deepEqual(call, {
-      args: [597, 2700, 120, false],
+      args: [597, 2700, 0, false],
       tabId: harness.createdTabs[0].id
     });
   }
+});
+
+test("skips the opening when saved progress is still inside the intro window", async () => {
+  const url = "https://v.qq.com/x/cover/abc123/ep4.html";
+  const frame = defaultFrame(60, 4, url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    episodeLabel: "第 4 集",
+    position: 60,
+    progress: 2.2
+  };
+  const harness = createHarness({
+    syncStore: {
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.resumed, false);
+  assert.equal(result.skippedIntro, true);
+  assert.equal(result.requestedPosition, 120);
+  assert.equal(result.currentTime, 120);
+  assert.equal(harness.skipConfirmationCalls.length, 1);
+  assert.deepEqual(harness.seekCalls[0].args, [120, 2700, 0, true]);
 });
 
 test("continues an explicitly selected episode record", async () => {
@@ -1312,7 +1638,7 @@ test("continues the current episode above the completion threshold", async () =>
   assert.deepEqual(harness.seekCalls[0].args, [
     1223.838786,
     1414.942969,
-    120,
+    0,
     false
   ]);
 });
@@ -1397,7 +1723,151 @@ test("opens a detected new episode when the last watched episode is complete", a
   assert.equal(harness.createdTabs.length, 1);
   assert.equal(harness.createdTabs[0].url, episode4Url);
   assert.equal(harness.seekCalls.length, 3);
-  assert.deepEqual(harness.seekCalls[0].args, [120, 0, 120, true]);
+  assert.deepEqual(harness.seekCalls[0].args, [120, 0, 0, true]);
+});
+
+test("keeps waiting through a preroll ad before skipping a new episode opening", async () => {
+  const episode3Url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const episode4Url = "https://v.qq.com/x/cover/abc123/ep4.html";
+  const frame = defaultFrame(1800, 3, episode3Url);
+  const record = {
+    ...knownRecordForFrame(frame, "庆余年"),
+    episodeCompleted: true,
+    position: 1800,
+    progress: 66.7
+  };
+  const harness = createHarness({
+    seekResults: [
+      {
+        currentTime: 0,
+        duration: 15,
+        found: true,
+        seeked: true,
+        shortIntroSkipped: true,
+        videoSource: "https://cdn.example.com/ad/preroll.mp4"
+      },
+      { currentTime: 120, duration: 2700, found: true, seeked: true },
+      { currentTime: 120, duration: 2700, found: true, seeked: true },
+      { currentTime: 120, duration: 2700, found: true, seeked: true }
+    ],
+    syncStore: {
+      [`vt.latest.${record.id}`]: {
+        checkedAt: Date.now(),
+        detectedAt: Date.now(),
+        episodeLabel: "第 4 集",
+        episodeNumber: 4,
+        id: record.id,
+        showId: record.id,
+        source: "url",
+        status: "ok",
+        updatedAt: Date.now(),
+        url: episode4Url,
+        version: 3
+      },
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.skippedIntro, true);
+  assert.equal(result.currentTime, 120);
+  assert.equal(result.requestedPosition, 120);
+  assert.equal(harness.seekCalls.length, 4);
+  assert.equal(harness.createdTabs[0].url, episode4Url);
+});
+
+test("resolves the next Bilibili episode URL from season data", async () => {
+  const url = "https://www.bilibili.com/bangumi/play/ss34430";
+  const html = bilibiliSeasonHtml(34430, 24, "咒术回战", false);
+  const frame = {
+    ...defaultFrame(1430, 1, url),
+    duration: 1434.88,
+    episodeCompleted: true
+  };
+  const record = {
+    ...knownRecordForFrame(frame, "咒术回战"),
+    duration: 1434.88,
+    episodeCompleted: true,
+    episodeLabel: "第 1 集",
+    maxWatchedEpisodeLabel: "第 1 集",
+    maxWatchedEpisodeNumber: 1,
+    name: "咒术回战 第一季",
+    position: 1430,
+    progress: 99.7,
+    url
+  };
+  const harness = createHarness({
+    fetch: async (fetchUrl) => {
+      if (fetchUrl.includes("api.bilibili.com/pgc/view/web/season")) {
+        return {
+          json: async () => ({
+            code: 0,
+            result: {
+              episodes: [
+                {
+                  id: 341309,
+                  link: "https://www.bilibili.com/bangumi/play/ep341309",
+                  show_title: "第1话 两面宿傩",
+                  title: "1"
+                },
+                {
+                  id: 341310,
+                  link: "https://www.bilibili.com/bangumi/play/ep341310",
+                  show_title: "第2话 为了自己",
+                  title: "2"
+                }
+              ]
+            }
+          }),
+          ok: true,
+          status: 200,
+          text: async () => ""
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => html
+      };
+    },
+    syncStore: {
+      [`vt.latest.${record.id}`]: {
+        checkedAt: Date.now(),
+        detectedAt: Date.now(),
+        episodeLabel: "第 24 集",
+        episodeNumber: 24,
+        id: record.id,
+        showId: record.id,
+        source: "season",
+        status: "ok",
+        updatedAt: Date.now(),
+        url: "",
+        version: 7
+      },
+      [`vt.show.${record.id}`]: record
+    }
+  });
+
+  const result = await harness.send(
+    { id: record.id, type: "VT_RESUME_SHOW" },
+    {}
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.episodeLabel, "第 2 集");
+  assert.equal(
+    result.url,
+    "https://www.bilibili.com/bangumi/play/ep341310"
+  );
+  assert.equal(result.requestedPosition, 120);
+  assert.equal(result.skippedIntro, true);
+  assert.equal(harness.createdTabs.length, 1);
+  assert.equal(harness.createdTabs[0].url, result.url);
 });
 
 test("opens the next episode instead of jumping to the latest available episode", async () => {
@@ -1839,9 +2309,10 @@ test("switches episodes without inheriting completed state or old progress", asy
   assert.equal(switched.written, true);
   const updatedShow = harness.syncStore[`vt.show.${show.id}`];
   assert.equal(updatedShow.episodeLabel, "第 4 集");
-  assert.equal(updatedShow.position, 0);
+  assert.equal(updatedShow.position, 120);
   assert.equal(updatedShow.episodeCompleted, false);
   assert.equal(updatedShow.maxWatchedEpisodeNumber, 4);
+  assert.deepEqual(harness.seekCalls[0].args, [120, 1200, 0, true]);
   assert.equal(harness.syncStore[`vt.episode.${episode3.id}`].position, 1000);
   assert.equal(harness.syncStore[`vt.episode.${episode3.id}`].completed, true);
   const episode4Key = Object.keys(harness.syncStore).find(
@@ -1850,8 +2321,63 @@ test("switches episodes without inheriting completed state or old progress", asy
       harness.syncStore[key].episodeLabel === "第 4 集"
   );
   assert.ok(episode4Key);
-  assert.equal(harness.syncStore[episode4Key].position, 0);
+  assert.equal(harness.syncStore[episode4Key].position, 120);
   assert.equal(harness.syncStore[episode4Key].completed, false);
+});
+
+test("keeps the new episode opening when the automatic skip is cancelled", async () => {
+  const episode3Url = "https://v.qq.com/x/cover/abc123/ep3.html";
+  const episode4Url = "https://v.qq.com/x/cover/abc123/ep4.html";
+  const episode3Frame = {
+    ...defaultFrame(1000, 3, episode3Url),
+    duration: 1200,
+    videoSource: "https://video.example.com/content/ep3.mp4"
+  };
+  const show = {
+    ...knownRecordForFrame(episode3Frame, "庆余年"),
+    duration: 1200,
+    episodeCompleted: true,
+    position: 1000,
+    progress: 83.3
+  };
+  const harness = createHarness({
+    skipConfirmationResults: [false],
+    syncStore: {
+      [`vt.show.${show.id}`]: show
+    }
+  });
+  harness.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title: "庆余年 第3集 - 腾讯视频",
+    url: episode3Url
+  });
+  harness.setFrameResult(episode3Frame);
+  await harness.send({ tabId: 7, type: "VT_GET_APP_STATE" }, {});
+
+  harness.advanceTime(1000);
+  harness.setTab({
+    active: true,
+    audible: true,
+    id: 7,
+    title: "庆余年 第4集 - 腾讯视频",
+    url: episode4Url
+  });
+  harness.setFrameResult({
+    ...defaultFrame(2, 4, episode4Url),
+    duration: 1200,
+    videoSource: "https://video.example.com/content/ep4.mp4"
+  });
+  await harness.send({ tabId: 7, type: "VT_SYNC_TAB" }, {});
+
+  assert.equal(harness.skipConfirmationCalls.length, 1);
+  assert.equal(harness.seekCalls.length, 0);
+  assert.equal(
+    harness.syncStore[`vt.show.${show.id}`].episodeLabel,
+    "第 4 集"
+  );
+  assert.equal(harness.syncStore[`vt.show.${show.id}`].position, 2);
 });
 
 test("ignores a new episode label until the video data catches up", async () => {
@@ -1922,7 +2448,7 @@ test("ignores a new episode label until the video data catches up", async () => 
   assert.equal(settled.written, true);
   const updatedShow = harness.syncStore[`vt.show.${show.id}`];
   assert.equal(updatedShow.episodeLabel, "第 4 集");
-  assert.equal(updatedShow.position, 0);
+  assert.equal(updatedShow.position, 120);
   assert.equal(updatedShow.episodeCompleted, false);
 });
 

@@ -53,6 +53,7 @@ const RESUME_SEEK_RETRY_MS = 500;
 const RESUME_SEEK_MAX_ATTEMPTS = 40;
 const RESUME_SEEK_STABLE_SAMPLES = 3;
 const RESUME_TAB_LOAD_TIMEOUT_MS = 12000;
+const SKIP_CONFIRM_SECONDS = 5;
 
 let sessionsCache = null;
 let sessionsLoading = null;
@@ -507,6 +508,11 @@ async function cancelTabResumeState(tabId) {
   cancelResumeAttempts(numericTabId);
   resumeGuards.delete(numericTabId);
   await cancelPlaybackGuardsOnTab(numericTabId);
+  await executeScript({
+    target: { frameIds: [0], tabId: numericTabId },
+    world: "MAIN",
+    func: cancelSkipPromptInMainWorld
+  }).catch(() => {});
 }
 
 function syncKeyFor(showId) {
@@ -1800,6 +1806,79 @@ async function fetchLatestEpisodeFromPage(record) {
   }
 }
 
+async function fetchBilibiliSeasonEpisodeUrl(seasonId, episodeNumber) {
+  if (typeof fetch !== "function") {
+    return "";
+  }
+  const normalizedSeasonId = String(seasonId || "").match(/^ss?(\d+)$/i);
+  const numericSeasonId = normalizedSeasonId
+    ? normalizedSeasonId[1]
+    : String(seasonId || "").match(/^\d+$/)
+      ? String(seasonId)
+      : "";
+  const targetNumber = Number(episodeNumber);
+  if (!numericSeasonId || !Number.isInteger(targetNumber) || targetNumber <= 0) {
+    return "";
+  }
+  const controller =
+    typeof AbortController === "function"
+      ? new AbortController()
+      : null;
+  const timer = setTimeout(() => {
+    controller?.abort();
+  }, LATEST_EPISODE_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(
+      `https://api.bilibili.com/pgc/view/web/season?season_id=${numericSeasonId}`,
+      {
+        cache: "no-store",
+        redirect: "follow",
+        signal: controller?.signal
+      }
+    );
+    if (!response || !response.ok || typeof response.json !== "function") {
+      return "";
+    }
+    const payload = await response.json();
+    if (!payload || Number(payload.code) !== 0 || !payload.result) {
+      return "";
+    }
+    const episodes = Array.isArray(payload.result.episodes)
+      ? payload.result.episodes
+      : [];
+    const match = episodes.find((episode) => {
+      if (!episode || typeof episode !== "object") {
+        return false;
+      }
+      let number = Core.parseEpisodeNumber(
+        episode.show_title || episode.long_title || ""
+      );
+      if (number == null) {
+        const numericTitle = String(episode.title || "").match(
+          /^\s*(\d{1,4})\s*$/
+        );
+        number = numericTitle ? Number(numericTitle[1]) : null;
+      }
+      return Number(number) === targetNumber;
+    });
+    if (!match) {
+      return "";
+    }
+    const link = String(match.link || match.share_url || "").trim();
+    if (/^https?:\/\//i.test(link)) {
+      return link;
+    }
+    const episodeId = match.ep_id ?? match.id;
+    return episodeId
+      ? `https://www.bilibili.com/bangumi/play/ep${episodeId}`
+      : "";
+  } catch (_error) {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function extractReliableLatestEpisode(html, options) {
   if (!EpisodeDiscovery || !EpisodeDiscovery.extractLatestEpisode) {
     throw new Error(I18n.t("当前环境无法检查网站更新"));
@@ -2222,11 +2301,97 @@ function inspectFrameInMainWorld() {
     return "";
   };
 
+  const readPresenceText = (selectors) => {
+    for (const selector of selectors) {
+      let elements;
+      try {
+        elements = document.querySelectorAll(selector);
+      } catch (_error) {
+        continue;
+      }
+      for (const element of elements) {
+        const text = normalize(element.textContent);
+        if (text) {
+          return text;
+        }
+      }
+    }
+    return "";
+  };
+
   const readMeta = (name) => {
     const element =
       document.querySelector(`meta[property="${name}"]`) ||
       document.querySelector(`meta[name="${name}"]`);
     return normalize(element && element.content);
+  };
+
+  const readBilibiliSeasonInfo = () => {
+    if (!/(^|\.)bilibili\.com$/i.test(location.hostname || "")) {
+      return null;
+    }
+    const script = document.getElementById("__NEXT_DATA__");
+    if (!script || !script.textContent) {
+      return null;
+    }
+    let root;
+    try {
+      root = JSON.parse(script.textContent);
+    } catch (_error) {
+      return null;
+    }
+    const findSeasonData = (value, depth) => {
+      if (!value || typeof value !== "object" || depth > 12) {
+        return null;
+      }
+      if (
+        !Array.isArray(value) &&
+        value.season_id != null &&
+        Array.isArray(value.seasons) &&
+        (Array.isArray(value.episodes) ||
+          value.title ||
+          value.season_title)
+      ) {
+        return value;
+      }
+      for (const key of Object.keys(value)) {
+        const found = findSeasonData(value[key], depth + 1);
+        if (found) {
+          return found;
+        }
+      }
+      return null;
+    };
+    const data = findSeasonData(root, 0);
+    if (!data) {
+      return null;
+    }
+    const seasonIdNumber = String(data.season_id || "").trim();
+    if (!/^\d+$/.test(seasonIdNumber)) {
+      return null;
+    }
+    const seasons = Array.isArray(data.seasons) ? data.seasons : [];
+    const currentSeason =
+      seasons.find(
+        (season) => String(season && season.season_id) === seasonIdNumber
+      ) || null;
+    const embeddedEpisodes = Array.isArray(data.episodes)
+      ? data.episodes.length
+      : 0;
+    const latestTitleNumber = Number(
+      String((data.new_ep && data.new_ep.title) || "").match(/\d{1,4}/)?.[0]
+    );
+    return {
+      episodeCount:
+        embeddedEpisodes ||
+        Math.max(0, Number(data.total) || 0) ||
+        latestTitleNumber ||
+        0,
+      seasonCount: seasons.length,
+      seasonId: `ss${seasonIdNumber}`,
+      seasonLabel: normalize(currentSeason && currentSeason.season_title),
+      seasonSeriesTitle: normalize(data.title || data.season_title)
+    };
   };
 
   const isVisibleElement = (element) => {
@@ -2308,6 +2473,31 @@ function inspectFrameInMainWorld() {
     return { detected: false, reason: "" };
   };
 
+  const isPreviewPlayer = (video) => {
+    let node = video && video.parentElement;
+    for (let depth = 0; depth < 10 && node; depth += 1) {
+      const marker = [
+        node.id,
+        typeof node.className === "string" ? node.className : "",
+        node.getAttribute ? node.getAttribute("data-role") : ""
+      ]
+        .filter(Boolean)
+        .join(" ");
+      if (
+        /preview-mini-player|preview-player|video-preview|hover-preview/i.test(
+          marker
+        )
+      ) {
+        return true;
+      }
+      const root =
+        typeof node.getRootNode === "function" ? node.getRootNode() : null;
+      node =
+        node.parentElement || (root && root.host ? root.host : null);
+    }
+    return false;
+  };
+
   const videos = [];
   const visitedRoots = new Set();
   const visitedVideos = new Set();
@@ -2317,7 +2507,9 @@ function inspectFrameInMainWorld() {
     }
     visitedRoots.add(root);
 
-    for (const video of root.querySelectorAll("video")) {
+    for (const video of root.querySelectorAll(
+      "video, fake-iframe-video, fake-video"
+    )) {
       if (!visitedVideos.has(video)) {
         visitedVideos.add(video);
         videos.push(video);
@@ -2330,6 +2522,7 @@ function inspectFrameInMainWorld() {
     }
   };
   collectVideos(document);
+  const seasonInfo = readBilibiliSeasonInfo();
   let bestVideo = null;
   let bestScore = -1;
   let bestAdEvidence = { detected: false, reason: "" };
@@ -2344,10 +2537,12 @@ function inspectFrameInMainWorld() {
 
     const duration = Number(video.duration);
     const adEvidence = detectAdEvidence(video);
+    const previewPlayer = isPreviewPlayer(video);
     const score =
-      (!video.paused && !video.ended ? 1e12 : 0) +
-      (!adEvidence.detected ? 1e10 : 0) +
-      Math.max(0, rect.width) * Math.max(0, rect.height) +
+      (previewPlayer ? 0 : 1e13) +
+      (!video.paused && !video.ended ? 1e11 : 0) +
+      (!adEvidence.detected ? 1e9 : 0) +
+      Math.max(0, rect.width) * Math.max(0, rect.height) * 100 +
       (Number.isFinite(duration) ? Math.min(duration, 10000) : 0);
     if (score > bestScore) {
       bestScore = score;
@@ -2357,13 +2552,21 @@ function inspectFrameInMainWorld() {
     }
   }
 
-  const episodeText = readText([
-    "[aria-current=\"true\"]",
-    "[class*=\"episode\"][class*=\"active\"]",
-    "[class*=\"episode\"][class*=\"current\"]",
-    "[class*=\"episode\"][class*=\"selected\"]",
-    "[class*=\"active\"][class*=\"playlist-item\"]"
-  ]);
+  const episodeText =
+    readText([
+      ".bpx-player-top-title",
+      "[class*=\"player-top-title\" i]",
+      "[class*=\"episoderowactive\" i]",
+      "[aria-current=\"true\"]",
+      "[class*=\"episode\"][class*=\"active\"]",
+      "[class*=\"episode\"][class*=\"current\"]",
+      "[class*=\"episode\"][class*=\"selected\"]",
+      "[class*=\"active\"][class*=\"playlist-item\"]"
+    ]) ||
+    readPresenceText([
+      ".bpx-player-top-title",
+      "[class*=\"episoderowactive\" i]"
+    ]);
   const titleText = readText([
     "[data-uia=\"video-title\"]",
     "[class*=\"video-title\"]",
@@ -2396,6 +2599,11 @@ function inspectFrameInMainWorld() {
     paused: bestVideo ? Boolean(bestVideo.paused) : true,
     readyState: bestVideo ? Number(bestVideo.readyState) || 0 : 0,
     score: Math.max(0, bestScore),
+    seasonCount: seasonInfo ? seasonInfo.seasonCount : 0,
+    seasonEpisodeCount: seasonInfo ? seasonInfo.episodeCount : 0,
+    seasonId: seasonInfo ? seasonInfo.seasonId : "",
+    seasonLabel: seasonInfo ? seasonInfo.seasonLabel : "",
+    seasonSeriesTitle: seasonInfo ? seasonInfo.seasonSeriesTitle : "",
     url: location.href,
     videoSource: bestSource,
     videoWidth: bestVideo ? Math.round(bestVideo.clientWidth || 0) : 0,
@@ -2419,25 +2627,49 @@ function scoreTitleCandidate(value, rawValue) {
   return score;
 }
 
+function isInternalPlayerFrame(result) {
+  const url = String((result && result.url) || "");
+  const title = Core.normalizeText(result && result.frameTitle);
+  return (
+    /fake-video-element-iframe\.html/i.test(url) ||
+    /thumbplayer-offline-log\.html/i.test(url) ||
+    /video\.qq\.com\/getcookie\//i.test(url) ||
+    /^(?:wasm-player-fake-video|Thumbplayer 离线日志|txv-2)$/i.test(title)
+  );
+}
+
 function buildSnapshot(tab, results) {
   const frameResults = results
     .map((injection) => injection && injection.result)
     .filter(Boolean);
-  const videoResults = frameResults
+  const contentFrameResults = frameResults.filter(
+    (result) => !isInternalPlayerFrame(result)
+  );
+  const allVideoResults = frameResults
     .filter((result) => result.hasVideo && Number(result.score) > 0)
     .sort((left, right) => Number(right.score) - Number(left.score));
+  const contentVideoResults = contentFrameResults
+    .filter((result) => result.hasVideo && Number(result.score) > 0)
+    .sort((left, right) => Number(right.score) - Number(left.score));
+  const videoResults = contentVideoResults.length
+    ? contentVideoResults
+    : allVideoResults;
   const bestVideo = videoResults[0] || null;
+  const bestContentVideo =
+    bestVideo && !isInternalPlayerFrame(bestVideo) ? bestVideo : null;
   const site = Core.getSite(tab.url || "");
+  const seasonInfo =
+    frameResults.find((result) => result.seasonId) || null;
 
   const rawTexts = [
-    bestVideo && bestVideo.activeEpisodeText,
+    bestContentVideo && bestContentVideo.activeEpisodeText,
     tab.title,
-    bestVideo && bestVideo.frameTitle,
-    bestVideo && bestVideo.ogTitle,
-    bestVideo && bestVideo.mediaSessionTitle,
-    ...frameResults.map((result) => result.activeEpisodeText),
-    ...frameResults.map((result) => result.frameTitle),
-    ...frameResults.map((result) => result.ogTitle)
+    bestContentVideo && bestContentVideo.frameTitle,
+    bestContentVideo && bestContentVideo.ogTitle,
+    bestContentVideo && bestContentVideo.mediaSessionTitle,
+    ...contentFrameResults.map((result) => result.activeEpisodeText),
+    ...contentFrameResults.map((result) => result.frameTitle),
+    ...contentFrameResults.map((result) => result.ogTitle)
   ]
     .map((value) => Core.normalizeText(value))
     .filter(Boolean);
@@ -2446,12 +2678,12 @@ function buildSnapshot(tab, results) {
   const seenTitles = new Set();
   for (const rawValue of [
     tab.title,
-    bestVideo && bestVideo.heading,
-    bestVideo && bestVideo.mediaSessionTitle,
-    bestVideo && bestVideo.ogTitle,
-    bestVideo && bestVideo.frameTitle,
-    ...frameResults.map((result) => result.heading),
-    ...frameResults.map((result) => result.ogTitle)
+    bestContentVideo && bestContentVideo.heading,
+    bestContentVideo && bestContentVideo.mediaSessionTitle,
+    bestContentVideo && bestContentVideo.ogTitle,
+    bestContentVideo && bestContentVideo.frameTitle,
+    ...contentFrameResults.map((result) => result.heading),
+    ...contentFrameResults.map((result) => result.ogTitle)
   ]) {
     const raw = Core.normalizeText(rawValue);
     if (!raw) {
@@ -2470,16 +2702,40 @@ function buildSnapshot(tab, results) {
   }
 
   titleCandidates.sort((left, right) => right.score - left.score);
-  const title = titleCandidates[0]?.value || I18n.t("当前视频");
-  const episodeLabel =
+  let title = titleCandidates[0]?.value || I18n.t("当前视频");
+  let seasonId = "";
+  let seasonLabel = "";
+  if (site.id === "bilibili" && seasonInfo) {
+    seasonId = Core.normalizeText(seasonInfo.seasonId)
+      .toLocaleLowerCase();
+    seasonLabel = Core.normalizeText(seasonInfo.seasonLabel);
+    const seasonSeriesTitle =
+      Core.cleanSeriesTitle(seasonInfo.seasonSeriesTitle || "") || title;
+    const titleIncludesSeason =
+      seasonLabel &&
+      seasonSeriesTitle
+        .toLocaleLowerCase()
+        .includes(seasonLabel.toLocaleLowerCase());
+    title =
+      seasonLabel && !titleIncludesSeason
+        ? `${seasonSeriesTitle} ${seasonLabel}`
+        : seasonSeriesTitle;
+  }
+  let episodeLabel =
     rawTexts.map((text) => Core.extractEpisodeLabel(text)).find(Boolean) || "";
+  if (site.id === "bilibili" && episodeLabel) {
+    const episodeNumber = Core.parseEpisodeNumber(episodeLabel);
+    if (episodeNumber != null) {
+      episodeLabel = Core.episodeLabelFromNumber(episodeNumber);
+    }
+  }
   const duration = bestVideo ? Math.max(0, Number(bestVideo.duration) || 0) : 0;
   const currentTime = bestVideo
     ? Math.max(0, Number(bestVideo.currentTime) || 0)
     : 0;
   const pageTitle =
     Core.normalizeText(tab.title) ||
-    Core.normalizeText(bestVideo && bestVideo.frameTitle);
+    Core.normalizeText(bestContentVideo && bestContentVideo.frameTitle);
 
   return {
     adDetected: Boolean(bestVideo && bestVideo.adDetected),
@@ -2494,7 +2750,11 @@ function buildSnapshot(tab, results) {
     hasVideo: Boolean(bestVideo),
     pageTitle,
     paused: bestVideo ? Boolean(bestVideo.paused) : true,
-    seriesKey: Core.deriveSeriesKey(tab.url || "", title),
+    seasonId,
+    seasonLabel,
+    seriesKey: Core.deriveSeriesKey(tab.url || "", title, {
+      seasonId
+    }),
     site: site.id,
     siteLabel: site.label,
     title,
@@ -2955,6 +3215,21 @@ async function resolveNextEpisodeTargetUrl(
     return knownTarget.url;
   }
 
+  if (Core.getSite(show.url || "").id === "bilibili") {
+    const seasonIdMatch = String(show.url || "").match(
+      /\/bangumi\/play\/ss(\d+)/i
+    );
+    if (seasonIdMatch) {
+      const apiUrl = await fetchBilibiliSeasonEpisodeUrl(
+        seasonIdMatch[1],
+        targetNumber
+      );
+      if (apiUrl) {
+        return apiUrl;
+      }
+    }
+  }
+
   const current = currentEpisodeForShow(show, sorted);
   const highestWatchedNumber = Math.max(
     Number(show.maxWatchedEpisodeNumber) || 0,
@@ -3011,6 +3286,18 @@ async function resolveNextEpisodeTargetUrl(
 
   try {
     const html = await fetchLatestEpisodeFromPage(show);
+    if (
+      EpisodeDiscovery &&
+      typeof EpisodeDiscovery.findEpisodeUrl === "function"
+    ) {
+      const mappedUrl = EpisodeDiscovery.findEpisodeUrl(html, {
+        currentUrl: show.url,
+        episodeNumber: targetNumber
+      });
+      if (/^https?:\/\//i.test(mappedUrl)) {
+        return mappedUrl;
+      }
+    }
     const discovery =
       EpisodeDiscovery &&
       typeof EpisodeDiscovery.extractLatestEpisode === "function"
@@ -3019,6 +3306,15 @@ async function resolveNextEpisodeTargetUrl(
             seriesName: show.name
           })
         : null;
+    if (discovery && discovery.seasonId) {
+      const apiUrl = await fetchBilibiliSeasonEpisodeUrl(
+        discovery.seasonId,
+        targetNumber
+      );
+      if (apiUrl) {
+        return apiUrl;
+      }
+    }
     if (
       discovery &&
       Number(discovery.number) >= targetNumber &&
@@ -3144,10 +3440,204 @@ function setResumeOverlayInMainWorld(payload) {
 async function setResumeOverlay(tabId, message, removeAfterMs) {
   await executeScript({
     args: [{ message, removeAfterMs }],
-    target: { frameId: 0, tabId },
+    target: { frameIds: [0], tabId: Number(tabId) },
     world: "MAIN",
     func: setResumeOverlayInMainWorld
   }).catch(() => []);
+}
+
+// This function is serialized into the top frame by chrome.scripting.executeScript.
+// Keep it self-contained: it cannot reference background.js variables.
+function confirmSkipCountdownInMainWorld(payload) {
+  const config = payload && typeof payload === "object" ? payload : {};
+  const id = String(config.id || "");
+  const seconds = Math.max(
+    1,
+    Math.min(60, Math.round(Number(config.seconds) || 5))
+  );
+  const template = String(
+    config.template || "{seconds} 秒后跳过"
+  );
+  const cancelLabel = String(config.cancelLabel || "取消");
+  const promptId = "video-tracker-skip-prompt";
+  const previous = window.__videoTrackerSkipPrompt;
+  if (previous && typeof previous.cancel === "function") {
+    previous.cancel(true);
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let remaining = seconds;
+    let timer = 0;
+
+    const root = document.createElement("div");
+    root.id = promptId;
+    root.setAttribute("role", "dialog");
+    root.setAttribute("aria-live", "polite");
+    root.style.cssText = [
+      "position:fixed",
+      "z-index:2147483647",
+      "left:50%",
+      "top:18px",
+      "transform:translateX(-50%)",
+      "display:flex",
+      "align-items:center",
+      "gap:12px",
+      "max-width:min(460px,calc(100vw - 32px))",
+      "padding:12px 14px 12px 16px",
+      "border:1px solid rgba(255,255,255,.24)",
+      "border-radius:10px",
+      "background:rgba(20,23,20,.96)",
+      "box-shadow:0 16px 40px rgba(0,0,0,.45)",
+      "color:#fff",
+      "font:600 14px/1.45 system-ui,-apple-system,'Segoe UI',sans-serif",
+      "pointer-events:auto"
+    ].join(";");
+
+    const message = document.createElement("span");
+    message.style.cssText = "flex:1;min-width:0";
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = cancelLabel;
+    button.style.cssText = [
+      "min-height:32px",
+      "flex:0 0 auto",
+      "padding:0 12px",
+      "border:1px solid rgba(255,255,255,.28)",
+      "border-radius:6px",
+      "background:rgba(255,255,255,.1)",
+      "color:#fff",
+      "cursor:pointer",
+      "font:inherit"
+    ].join(";");
+    button.addEventListener("pointerdown", (event) => {
+      event.stopPropagation();
+    });
+
+    const onKeyDown = (event) => {
+      if (event.key !== "Escape") {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      finish(true);
+    };
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = 0;
+      }
+      document.removeEventListener("keydown", onKeyDown, true);
+      const current = document.getElementById(promptId);
+      if (current && current.parentNode) {
+        current.parentNode.removeChild(current);
+      }
+      if (window.__videoTrackerSkipPrompt === state) {
+        window.__videoTrackerSkipPrompt = null;
+      }
+    };
+
+    const finish = (cancelled) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve({
+        cancelled: Boolean(cancelled),
+        confirmed: !cancelled,
+        id
+      });
+    };
+
+    const state = {
+      id,
+      cancel: () => finish(true)
+    };
+
+    const updateMessage = () => {
+      message.textContent = template.replace(
+        "{seconds}",
+        String(remaining)
+      );
+    };
+
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(true);
+    });
+    root.append(message, button);
+
+    const existing = document.getElementById(promptId);
+    if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+    (document.documentElement || document.body).appendChild(root);
+    window.__videoTrackerSkipPrompt = state;
+    document.addEventListener("keydown", onKeyDown, true);
+    updateMessage();
+
+    const tick = () => {
+      if (settled) {
+        return;
+      }
+      remaining -= 1;
+      if (remaining <= 0) {
+        finish(false);
+        return;
+      }
+      updateMessage();
+      timer = setTimeout(tick, 1000);
+    };
+    timer = setTimeout(tick, 1000);
+  });
+}
+
+async function waitForSkipConfirmation(tabId, action) {
+  const id = `skip-${action}-${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+  const template = I18n.t(
+    action === "ending"
+      ? "{seconds} 秒后跳过结尾"
+      : "{seconds} 秒后跳过开头"
+  );
+  try {
+    const results = await executeScript({
+      args: [
+        {
+          cancelLabel: I18n.t("取消"),
+          id,
+          seconds: SKIP_CONFIRM_SECONDS,
+          template
+        }
+      ],
+      target: { frameIds: [0], tabId: Number(tabId) },
+      world: "MAIN",
+      func: confirmSkipCountdownInMainWorld
+    });
+    const result = results && results[0] && results[0].result;
+    return Boolean(
+      result &&
+        result.id === id &&
+        result.confirmed &&
+        !result.cancelled
+    );
+  } catch (_error) {
+    return false;
+  }
+}
+
+function cancelSkipPromptInMainWorld() {
+  const prompt = window.__videoTrackerSkipPrompt;
+  if (prompt && typeof prompt.cancel === "function") {
+    prompt.cancel(true);
+    return { cancelled: true };
+  }
+  return { cancelled: false };
 }
 
 // This function is serialized into every frame by chrome.scripting.executeScript.
@@ -3265,7 +3755,9 @@ function seekPlaybackInMainWorld(
         return;
       }
       seenRoots.add(root);
-      for (const video of root.querySelectorAll("video")) {
+      for (const video of root.querySelectorAll(
+        "video, fake-iframe-video, fake-video"
+      )) {
         if (!seenVideos.has(video)) {
           seenVideos.add(video);
           foundVideos.push(video);
@@ -3379,7 +3871,9 @@ function seekPlaybackInMainWorld(
     }
     visitedRoots.add(root);
 
-    for (const video of root.querySelectorAll("video")) {
+    for (const video of root.querySelectorAll(
+      "video, fake-iframe-video, fake-video"
+    )) {
       if (!visitedVideos.has(video)) {
         visitedVideos.add(video);
         videos.push(video);
@@ -3392,6 +3886,30 @@ function seekPlaybackInMainWorld(
     }
   };
   collectVideos(document);
+  const isPreviewPlayer = (video) => {
+    let node = video && video.parentElement;
+    for (let depth = 0; depth < 10 && node; depth += 1) {
+      const marker = [
+        node.id,
+        typeof node.className === "string" ? node.className : "",
+        node.getAttribute ? node.getAttribute("data-role") : ""
+      ]
+        .filter(Boolean)
+        .join(" ");
+      if (
+        /preview-mini-player|preview-player|video-preview|hover-preview/i.test(
+          marker
+        )
+      ) {
+        return true;
+      }
+      const root =
+        typeof node.getRootNode === "function" ? node.getRootNode() : null;
+      node =
+        node.parentElement || (root && root.host ? root.host : null);
+    }
+    return false;
+  };
   let bestVideo = null;
   let bestScore = -Infinity;
 
@@ -3410,11 +3928,13 @@ function seekPlaybackInMainWorld(
 
     const durationCompatible =
       !minimumCompatibleDuration || duration >= minimumCompatibleDuration;
+    const previewPlayer = isPreviewPlayer(video);
     const score =
-      (video.__videoTrackerResumeTarget ? 1e13 : 0) +
-      (durationCompatible ? 1e12 : 0) +
+      (video.__videoTrackerResumeTarget ? 1e15 : 0) +
+      (durationCompatible ? 1e13 : 0) +
+      (previewPlayer ? 0 : 1e12) +
       (!video.paused && !video.ended ? 1e10 : 0) +
-      Math.max(0, rect.width) * Math.max(0, rect.height) +
+      Math.max(0, rect.width) * Math.max(0, rect.height) * 100 +
       Math.min(duration, 10000);
     if (score > bestScore) {
       bestScore = score;
@@ -3693,7 +4213,9 @@ function seekPlaybackInMainWorld(
             return;
           }
           visitedRoots.add(root);
-          for (const video of root.querySelectorAll("video")) {
+          for (const video of root.querySelectorAll(
+            "video, fake-iframe-video, fake-video"
+          )) {
             if (!visitedVideos.has(video)) {
               visitedVideos.add(video);
               videos.push(video);
@@ -4022,7 +4544,9 @@ function cancelPlaybackGuardInMainWorld() {
       return;
     }
     visitedRoots.add(root);
-    for (const video of root.querySelectorAll("video")) {
+    for (const video of root.querySelectorAll(
+      "video, fake-iframe-video, fake-video"
+    )) {
       visitedVideos.add(video);
     }
     for (const element of root.querySelectorAll("*")) {
@@ -4066,7 +4590,9 @@ function skipPlaybackEndingInMainWorld(endingSkipSeconds) {
       return;
     }
     visitedRoots.add(root);
-    for (const video of root.querySelectorAll("video")) {
+    for (const video of root.querySelectorAll(
+      "video, fake-iframe-video, fake-video"
+    )) {
       if (!visitedVideos.has(video)) {
         visitedVideos.add(video);
         videos.push(video);
@@ -4270,6 +4796,28 @@ async function installResumeSwitchWatcher(tabId) {
   }).catch(() => {});
 }
 
+async function seekResultLooksLikeAdvertisement(tabId, result) {
+  if (!result) {
+    return false;
+  }
+  const videoSource = String(result.videoSource || "");
+  if (sourceLooksLikeAdvertisement(videoSource)) {
+    return true;
+  }
+  const duration = Math.max(0, Number(result.duration) || 0);
+  if (duration > 0 && duration <= AD_DURATION_MAX_SEC) {
+    const tab = await getTab(tabId).catch(() => null);
+    const site = tab ? Core.getSite(tab.url || "") : null;
+    if (site && site.id === "tencent") {
+      return true;
+    }
+  }
+  const snapshot = await getTabSnapshot(tabId, { fresh: true }).catch(
+    () => null
+  );
+  return Boolean(snapshot && snapshot.adDetected);
+}
+
 async function seekTabPlayback(
   tabId,
   position,
@@ -4372,7 +4920,15 @@ async function seekTabPlayback(
           4,
           Math.max(1, targetPosition * 0.01)
         );
-        if (
+        const introMatchIsAdvertisement =
+          Boolean(introOnly) &&
+          Boolean(bestMatch.shortIntroSkipped) &&
+          (await seekResultLooksLikeAdvertisement(tabId, bestMatch));
+        if (introMatchIsAdvertisement) {
+          stableSamples = 0;
+          lastMatch = null;
+          lastReason = "advertisement";
+        } else if (
           bestMatch.shortIntroSkipped ||
           matchCurrentTime + tolerance >= targetPosition
         ) {
@@ -4508,23 +5064,54 @@ async function resumeShow(message) {
   );
   const storedPosition = Math.max(0, Number(target.position) || 0);
   const duration = Math.max(0, Number(target.duration) || 0);
-  const shouldResume = selection.canResume;
+  let shouldResume = selection.canResume;
   const effectiveSkip = effectiveShowSkipSettings(show, appSettings);
-  let introPosition =
-    !shouldResume && storedPosition <= 0
-      ? effectiveSkip.skipIntroSeconds
-      : 0;
-  if (
-    introPosition > 0 &&
-    duration > 0 &&
-    introPosition > duration * 0.25
-  ) {
-    introPosition = 0;
+  let introPosition = 0;
+  const configuredIntroSkip = effectiveSkip.skipIntroSeconds;
+  if (configuredIntroSkip > 0) {
+    const introTolerance = Math.min(
+      4,
+      Math.max(1, configuredIntroSkip * 0.01)
+    );
+    const startsInsideIntro =
+      storedPosition <= 0 ||
+      storedPosition + introTolerance < configuredIntroSkip;
+    const introFitsContent =
+      duration <= 0 || configuredIntroSkip <= duration * 0.25;
+    if (startsInsideIntro && introFitsContent) {
+      introPosition = configuredIntroSkip;
+      shouldResume = false;
+    }
   }
-  const requestedPosition = shouldResume
+  let requestedPosition = shouldResume
     ? Math.max(0, storedPosition - RESUME_REWIND_SECONDS)
     : introPosition;
-  const shouldSeek = shouldResume || introPosition > 0;
+  let shouldSeek = shouldResume || introPosition > 0;
+  if (!shouldResume && introPosition > 0) {
+    await cancelPlaybackGuardsOnTab(tab.id);
+    const confirmed = await waitForSkipConfirmation(tab.id, "intro");
+    if (!confirmed) {
+      introPosition = 0;
+      requestedPosition = 0;
+      shouldSeek = false;
+      await setResumeOverlay(tab.id, "", 0);
+      await maybeResumeTrackedTab(tab.id).catch(() => {});
+      return {
+        allComplete: selection.allComplete,
+        cancelled: false,
+        currentTime: 0,
+        episodeLabel: target.episodeLabel || show.episodeLabel || "",
+        ok: true,
+        requestedPosition: 0,
+        reusedTab,
+        resumed: false,
+        skippedIntro: false,
+        skipCancelled: true,
+        tabId: tab.id,
+        url
+      };
+    }
+  }
   let resumeAttempt = null;
   if (shouldSeek) {
     await cancelPlaybackGuardsOnTab(tab.id);
@@ -4560,7 +5147,7 @@ async function resumeShow(message) {
       duration,
       resumeAttempt,
       Core.parseEpisodeNumber(target.episodeLabel || show.episodeLabel),
-      effectiveSkip.skipEndingSeconds,
+      0,
       !shouldResume
     ).finally(() => endResumeAttempt(resumeAttempt));
   }
@@ -4774,6 +5361,16 @@ function episodeIdentityChanged(previousKey, nextKey) {
   return true;
 }
 
+function episodeIdentityAdvanced(previousKey, nextKey) {
+  const previousNumber = Core.parseEpisodeNumber(previousKey);
+  const nextNumber = Core.parseEpisodeNumber(nextKey);
+  return (
+    previousNumber != null &&
+    nextNumber != null &&
+    nextNumber > previousNumber
+  );
+}
+
 function videoSourceKey(value) {
   try {
     const source = new URL(value);
@@ -4824,6 +5421,26 @@ function episodeReachedSkippedEnding(snapshot, endingSkipSeconds) {
       Math.max(duration * 0.5, duration - boundedEndingSkip) &&
     position < duration - 1
   );
+}
+
+function episodeIntroSkipTarget(snapshot, introSkipSeconds) {
+  const duration = Math.max(0, Number(snapshot && snapshot.duration) || 0);
+  const position = Math.max(
+    0,
+    Number(snapshot && snapshot.currentTime) || 0
+  );
+  const introSkip = Math.max(
+    0,
+    Math.min(MAX_SKIP_SECONDS, Math.round(Number(introSkipSeconds) || 0))
+  );
+  if (introSkip <= 0 || duration <= 0 || introSkip > duration * 0.25) {
+    return 0;
+  }
+  const tolerance = Math.min(4, Math.max(1, introSkip * 0.01));
+  if (position + tolerance >= introSkip || position >= duration - 1) {
+    return 0;
+  }
+  return Math.min(introSkip, Math.max(0, duration - 0.5));
 }
 
 function episodeReachedCompletion(
@@ -5308,26 +5925,91 @@ async function updateTrackedTab(tabId, options) {
 
   const appSettings = await getAppSettings();
   const effectiveSkip = effectiveShowSkipSettings(record, appSettings);
-  const skippedEnding =
+  const introPosition =
+    episodeIdentityAdvanced(previousEpisodeKey, nextEpisodeKey)
+    ? episodeIntroSkipTarget(snapshot, effectiveSkip.skipIntroSeconds)
+    : 0;
+  let introSkipped = false;
+  if (introPosition > 0) {
+    const confirmed = await waitForSkipConfirmation(tabId, "intro");
+    if (confirmed) {
+      const results = await executeScript({
+        args: [
+          introPosition,
+          Math.max(0, Number(snapshot.duration) || 0),
+          0,
+          true
+        ],
+        target: { allFrames: true, tabId },
+        world: "MAIN",
+        func: seekPlaybackInMainWorld
+      }).catch(() => []);
+      const tolerance = Math.min(4, Math.max(1, introPosition * 0.01));
+      const appliedResult = results
+        .map((injection) => injection && injection.result)
+        .find(
+          (result) =>
+            result &&
+            !result.cancelled &&
+            result.found &&
+            result.seeked &&
+            !result.shortIntroSkipped &&
+            (Number(result.currentTime) || 0) + tolerance >= introPosition
+        );
+      introSkipped = Boolean(appliedResult);
+      if (introSkipped) {
+        session.lastObservedPosition = introPosition;
+      }
+    } else {
+      session.introSkipDismissedKey = nextEpisodeKey;
+    }
+  }
+  const observedPosition = introSkipped
+    ? introPosition
+    : snapshot.currentTime;
+  const observedSnapshot = introSkipped
+    ? { ...snapshot, currentTime: observedPosition }
+    : snapshot;
+  const endingWindowReached =
     !episodeChanged &&
     episodeReachedSkippedEnding(
       snapshot,
       effectiveSkip.skipEndingSeconds
     );
-  if (skippedEnding) {
-    await executeScript({
-      args: [effectiveSkip.skipEndingSeconds],
-      target: { allFrames: true, tabId },
-      world: "MAIN",
-      func: skipPlaybackEndingInMainWorld
-    }).catch(() => []);
+  if (!endingWindowReached) {
+    delete session.endingSkipDismissedKey;
   }
+  const endingSkipDismissed =
+    endingWindowReached &&
+    session.endingSkipDismissedKey === nextEpisodeKey;
+  let skippedEnding = false;
+  if (endingWindowReached && !endingSkipDismissed) {
+    const confirmed = await waitForSkipConfirmation(tabId, "ending");
+    if (confirmed) {
+      const results = await executeScript({
+        args: [effectiveSkip.skipEndingSeconds],
+        target: { allFrames: true, tabId },
+        world: "MAIN",
+        func: skipPlaybackEndingInMainWorld
+      }).catch(() => []);
+      skippedEnding = results
+        .map((injection) => injection && injection.result)
+        .some((result) => result && result.skipped);
+    } else {
+      session.endingSkipDismissedKey = nextEpisodeKey;
+    }
+  }
+  const completionEndingSkip =
+    endingWindowReached &&
+    session.endingSkipDismissedKey === nextEpisodeKey
+      ? 0
+      : effectiveSkip.skipEndingSeconds;
   const completedNow = Boolean(
     skippedEnding ||
     episodeReachedCompletion(
-      snapshot,
+      observedSnapshot,
       session,
-      effectiveSkip.skipEndingSeconds
+      completionEndingSkip
     )
   );
   let updated = sanitizeRecord({
@@ -5341,7 +6023,7 @@ async function updateTrackedTab(tabId, options) {
         ? snapshot.episodeLabel
         : record.episodeLabel,
     pageTitle: snapshot.pageTitle || record.pageTitle,
-    position: snapshot.currentTime,
+    position: observedPosition,
     progressUpdatedAt: now,
     seriesKey: session.seriesKey,
     site: snapshot.site || record.site,
@@ -5389,7 +6071,7 @@ async function updateTrackedTab(tabId, options) {
   const device = await getLocalDeviceProfile();
   const episodeRecord = episodeRecordFromSnapshot(
     updated,
-    snapshot,
+    observedSnapshot,
     existingEpisode,
     device,
     completedNow

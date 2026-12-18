@@ -188,6 +188,10 @@
       .replace(/第\s*[0-9零〇一二两三四五六七八九十百千万]+\s*[集话話期回].*$/g, "")
       .replace(/先行\s*\d{1,4}\s*[集话話].*$/g, "")
       .replace(/[\s\-_|｜·:：]*\d{1,4}\s*[集话話期回](?:.*)$/g, "")
+      .replace(
+        /\s*[-_|｜]\s*(?:(?:番剧|全集|高清正版|高清完整版|免费观看|在线观看|立即观看)[\s\-_|｜]*)+(?:.*)$/i,
+        ""
+      )
       .replace(/\s*[-_|｜]\s*(?:在线观看|高清完整版|免费观看|立即观看).*$/i, "")
       .replace(/\s+/g, " ")
       .replace(/^[\s\-_|｜·:：]+|[\s\-_|｜·:：]+$/g, "")
@@ -214,7 +218,18 @@
     return match || { id: "generic", label: host.replace(/^www\./i, "") || "网页视频" };
   }
 
-  function getAdapterSeriesId(url, siteId) {
+  function normalizeBilibiliSeasonId(value) {
+    const text = normalizeText(value).toLocaleLowerCase();
+    if (!text) {
+      return "";
+    }
+    if (/^ss\d+$/.test(text)) {
+      return text;
+    }
+    return /^\d+$/.test(text) ? `ss${text}` : "";
+  }
+
+  function getAdapterSeriesId(url, siteId, options) {
     let parsed;
     try {
       parsed = new URL(url);
@@ -226,6 +241,12 @@
     let match;
 
     if (siteId === "bilibili") {
+      const seasonId = normalizeBilibiliSeasonId(
+        options && options.seasonId
+      );
+      if (seasonId) {
+        return seasonId;
+      }
       match = path.match(/\/bangumi\/(?:play|media)\/(ss\d+|md\d+)/i);
       if (match) {
         return match[1].toLowerCase();
@@ -273,9 +294,9 @@
     return "";
   }
 
-  function deriveSeriesKey(url, title) {
+  function deriveSeriesKey(url, title, options) {
     const site = getSite(url);
-    const adapterId = getAdapterSeriesId(url, site.id);
+    const adapterId = getAdapterSeriesId(url, site.id, options);
     const titleKey = normalizeText(cleanSeriesTitle(title)).toLocaleLowerCase();
     return `${site.id}:${adapterId || titleKey || "untitled"}`;
   }

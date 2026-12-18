@@ -39,7 +39,6 @@
   }
   const initialSortMode = readStoredSortMode();
   const state = {
-    actionPointerGuard: null,
     category: "watching",
     device: null,
     devices: [],
@@ -62,7 +61,11 @@
     toastTimer: null,
     view: "library"
   };
+  let lastDetailRenderSignature = "";
+  let lastDeviceListRenderSignature = "";
   let lastShowsRenderSignature = "";
+  let pendingRender = false;
+  let pointerInteractionActive = false;
 
   const elements = {
     cancelDeleteButton: document.getElementById("cancelDeleteButton"),
@@ -711,6 +714,22 @@
     if (elements.deviceList.querySelector("[data-device-name]:focus")) {
       return;
     }
+    const renderSignature = JSON.stringify(
+      devices.map((device) => ({
+        browser: device.browser || "",
+        current: Boolean(device.current),
+        id: device.id || "",
+        lastSeenAt: Number(device.lastSeenAt) || 0,
+        localIp: device.localIp || "",
+        name: device.name || "",
+        platform: device.platform || "",
+        publicIp: device.publicIp || ""
+      }))
+    );
+    if (renderSignature === lastDeviceListRenderSignature) {
+      return;
+    }
+    lastDeviceListRenderSignature = renderSignature;
     if (!devices.length) {
       elements.deviceList.innerHTML =
         `<p class="device-list-empty">${escapeHtml(
@@ -857,10 +876,12 @@
         maxWatchedEpisodeNumber: Number(show.maxWatchedEpisodeNumber) || 0,
         name: show.name,
         pendingAction: state.statusPending.get(show.id) || "",
-        progressUpdatedAt: Number(show.progressUpdatedAt) || 0,
+        progressUpdatedAt: Math.floor(
+          (Number(show.progressUpdatedAt) || 0) / 60000
+        ),
         site: show.site,
         siteLabel: show.siteLabel,
-        updatedAt: Number(show.updatedAt) || 0
+        updatedAt: Math.floor((Number(show.updatedAt) || 0) / 60000)
       })),
       total: state.shows.length
     });
@@ -1187,6 +1208,7 @@
   function renderDetail() {
     const show = state.shows.find((item) => item.id === state.selectedShowId);
     if (!show) {
+      lastDetailRenderSignature = "";
       elements.detailPanel.innerHTML = "";
       elements.detailPanel.hidden = true;
       elements.libraryDashboard.hidden = false;
@@ -1221,6 +1243,51 @@
         : I18n.t("尚未检查网站更新");
     const defaults = normalizedSettings(state.settings);
     const effectiveSkip = effectiveSkipSettings(show);
+    const renderSignature = JSON.stringify({
+      defaults,
+      effectiveSkip,
+      episodeFilter: state.episodeFilter,
+      episodes: allEpisodes.map((episode) => ({
+        completed: Boolean(episode.completed),
+        deviceIp: episode.deviceIp || "",
+        deviceName: episode.deviceName || "",
+        devicePublicIp: episode.devicePublicIp || "",
+        duration: Number(episode.duration) || 0,
+        episodeLabel: episode.episodeLabel || "",
+        id: episode.id || "",
+        pageTitle: episode.pageTitle || "",
+        position: Number(episode.position) || 0,
+        showId: episode.showId || "",
+        updatedAt: Math.floor((Number(episode.updatedAt) || 0) / 60000),
+        url: episode.url || ""
+      })),
+      resumePending: state.resumePendingShowId === show.id,
+      selectedShowId: show.id,
+      show: {
+        episodeLabel: show.episodeLabel || "",
+        hasNewEpisode: Boolean(show.hasNewEpisode),
+        latestCheckError: show.latestCheckError || "",
+        latestCheckedAt: Math.floor(
+          (Number(show.latestCheckedAt) || 0) / 60000
+        ),
+        latestEpisodeLabel: show.latestEpisodeLabel || "",
+        latestEpisodeNumber: Number(show.latestEpisodeNumber) || 0,
+        maxWatchedEpisodeLabel: show.maxWatchedEpisodeLabel || "",
+        maxWatchedEpisodeNumber: Number(show.maxWatchedEpisodeNumber) || 0,
+        name: show.name || "",
+        siteLabel: show.siteLabel || "",
+        skipEndingSeconds: show.skipEndingSeconds ?? null,
+        skipIntroSeconds: show.skipIntroSeconds ?? null,
+        updatedAt: Math.floor((Number(show.updatedAt) || 0) / 60000)
+      }
+    });
+    if (
+      renderSignature === lastDetailRenderSignature &&
+      elements.detailPanel.childElementCount
+    ) {
+      return;
+    }
+    lastDetailRenderSignature = renderSignature;
     const skipDraft = state.skipDrafts.get(show.id) || null;
     const skipIntroValue =
       skipDraft && "skipIntroSeconds" in skipDraft
@@ -1428,6 +1495,11 @@
   }
 
   function render() {
+    if (pointerInteractionActive) {
+      pendingRender = true;
+      return;
+    }
+    pendingRender = false;
     updateSyncState();
     updateNetworkState();
     renderDeviceList();
@@ -1443,7 +1515,6 @@
       elements.detailPanel.innerHTML = "";
       document.title = I18n.t("追剧列表 - 剧迹");
     }
-    I18n.localize(document);
   }
 
   async function loadLibrary() {
@@ -1563,6 +1634,8 @@
             time: Core.formatTime(response.currentTime)
           })
         );
+      } else if (response.skipCancelled) {
+        showToast(I18n.t("已取消跳过开头"));
       } else if (Number(response.requestedPosition) > 0) {
         showToast(
           I18n.t("{episode}已打开，网站暂不支持自动定位", {
@@ -2144,68 +2217,36 @@
       : null;
   }
 
-  document.addEventListener(
-    "click",
-    (event) => {
-      const guard = state.actionPointerGuard;
-      if (!guard || Number(event.detail) === 0) {
-        return;
-      }
-      state.actionPointerGuard = null;
-      if (Date.now() - guard.at > 1500) {
-        return;
-      }
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    },
-    true
-  );
-
-  document.addEventListener(
-    "pointerdown",
-    (event) => {
-      if (event.button !== 0 || event.isPrimary === false) {
-        return;
-      }
-      const resumeButton = closestActionTarget(event, "[data-resume-show-id]");
-      const openButton = closestActionTarget(event, "[data-open-url]");
-      if (!resumeButton && !openButton) {
-        return;
-      }
-
-      state.actionPointerGuard = {
-        at: Date.now(),
-        key: resumeButton
-          ? `resume:${resumeButton.dataset.resumeShowId}`
-          : `open:${openButton.dataset.openEpisodeId}`
-      };
-      event.preventDefault();
-      event.stopPropagation();
-      if (resumeButton) {
-        void resumeShow(resumeButton.dataset.resumeShowId);
-      } else {
-        void resumeShow(
-          openButton.dataset.openShowId,
-          openButton.dataset.openEpisodeId
-        );
-      }
-    },
-    true
-  );
-
-  const clearPointerActionGuard = () => {
-    const guard = state.actionPointerGuard;
-    if (!guard) {
+  const finishPointerInteraction = () => {
+    if (!pointerInteractionActive) {
+      return;
+    }
+    pointerInteractionActive = false;
+    if (!pendingRender) {
       return;
     }
     setTimeout(() => {
-      if (state.actionPointerGuard === guard) {
-        state.actionPointerGuard = null;
+      if (!pointerInteractionActive) {
+        render();
       }
     }, 0);
   };
-  document.addEventListener("pointerup", clearPointerActionGuard, true);
-  document.addEventListener("pointercancel", clearPointerActionGuard, true);
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (
+        event.isPrimary === false ||
+        (event.pointerType === "mouse" && event.button !== 0)
+      ) {
+        return;
+      }
+      pointerInteractionActive = true;
+    },
+    true
+  );
+  document.addEventListener("pointerup", finishPointerInteraction, true);
+  document.addEventListener("pointercancel", finishPointerInteraction, true);
+  window.addEventListener("blur", finishPointerInteraction);
 
   document.addEventListener("click", (event) => {
     const resumeButton = closestActionTarget(event, "[data-resume-show-id]");

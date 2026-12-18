@@ -34,6 +34,12 @@ test("cleans site titles but keeps the drama name", () => {
     Core.cleanSeriesTitle("漫长的季节 第03集_哔哩哔哩_bilibili"),
     "漫长的季节"
   );
+  assert.equal(
+    Core.cleanSeriesTitle(
+      "咒术回战-番剧-全集-高清正版在线观看-bilibili-哔哩哔哩"
+    ),
+    "咒术回战"
+  );
   assert.equal(Core.cleanSeriesTitle("Episode 3"), "Episode 3");
   assert.equal(Core.cleanSeriesTitle("沧元图 101集-Omofun动漫"), "沧元图");
   assert.equal(Core.cleanSeriesTitle("沧元图 先行104集-Omofun动漫"), "沧元图");
@@ -57,6 +63,21 @@ test("derives stable adapter series keys", () => {
       "沧元图 101集-Omofun动漫"
     ),
     "omofun:anime:01b4f32464ea949eafbcaed8"
+  );
+  assert.equal(
+    Core.deriveSeriesKey(
+      "https://www.bilibili.com/bangumi/play/ep341309",
+      "咒术回战 第一季",
+      { seasonId: "ss34430" }
+    ),
+    "bilibili:ss34430"
+  );
+  assert.equal(
+    Core.deriveSeriesKey(
+      "https://www.bilibili.com/bangumi/play/ss45574",
+      "咒术回战 第二季"
+    ),
+    "bilibili:ss45574"
   );
 });
 

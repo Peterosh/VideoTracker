@@ -198,6 +198,23 @@
     return result[STORAGE_KEY] || null;
   }
 
+  function profileSignature(profile) {
+    const source = profile && typeof profile === "object" ? profile : {};
+    return JSON.stringify({
+      browser: String(source.browser || ""),
+      customName: Boolean(source.customName),
+      id: String(source.id || ""),
+      localIp: String(source.localIp || ""),
+      name: String(source.name || ""),
+      nameUpdatedAt: Number(source.nameUpdatedAt) || 0,
+      networkUpdatedAt: Number(source.networkUpdatedAt) || 0,
+      platform: String(source.platform || ""),
+      publicIp: String(source.publicIp || ""),
+      publicIpProvider: String(source.publicIpProvider || ""),
+      publicIpUpdatedAt: Number(source.publicIpUpdatedAt) || 0
+    });
+  }
+
   async function getNetworkInfoEnabled() {
     const result = await getStorage(NETWORK_INFO_KEY);
     return Boolean(result[NETWORK_INFO_KEY]);
@@ -265,17 +282,27 @@
       nameUpdatedAt: Number(existing && existing.nameUpdatedAt) || 0,
       networkUpdatedAt: shouldRefreshLocalIp
         ? now
-        : existing && existing.networkUpdatedAt,
+        : networkInfoEnabled
+          ? Number(existing && existing.networkUpdatedAt) || 0
+          : 0,
       platform,
       publicIp: networkInfoEnabled ? publicIpResult.address || "" : "",
       publicIpProvider: networkInfoEnabled
         ? publicIpResult.provider || ""
         : "",
-      publicIpUpdatedAt: networkInfoEnabled && shouldRefreshPublicIp
+      publicIpUpdatedAt: shouldRefreshPublicIp
         ? now
-        : existing && existing.publicIpUpdatedAt,
+        : networkInfoEnabled
+          ? Number(existing && existing.publicIpUpdatedAt) || 0
+          : 0,
       updatedAt: now
     };
+    if (
+      existing &&
+      profileSignature(existing) === profileSignature(profile)
+    ) {
+      return existing;
+    }
     await setStorage({ [STORAGE_KEY]: profile });
     return profile;
   }

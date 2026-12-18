@@ -51,6 +51,117 @@
       : null;
   }
 
+  function parseBilibiliSeasonData(source) {
+    const match = String(source || "").match(
+      /<script\b[^>]*\bid=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i
+    );
+    if (!match) {
+      return null;
+    }
+    let root;
+    try {
+      root = JSON.parse(match[1]);
+    } catch (_error) {
+      return null;
+    }
+    const findSeasonData = (value, depth) => {
+      if (!value || typeof value !== "object" || depth > 12) {
+        return null;
+      }
+      if (
+        !Array.isArray(value) &&
+        value.season_id != null &&
+        Array.isArray(value.seasons) &&
+        (Array.isArray(value.episodes) ||
+          Number(value.total) > 0 ||
+          (value.new_ep && typeof value.new_ep === "object"))
+      ) {
+        return value;
+      }
+      for (const key of Object.keys(value)) {
+        const found = findSeasonData(value[key], depth + 1);
+        if (found) {
+          return found;
+        }
+      }
+      return null;
+    };
+    return findSeasonData(root, 0);
+  }
+
+  function bilibiliEpisodeEntries(data) {
+    if (!data) {
+      return [];
+    }
+    if (!Array.isArray(data.episodes) || !data.episodes.length) {
+      const newEpisode =
+        data.new_ep && typeof data.new_ep === "object"
+          ? data.new_ep
+          : {};
+      let number = validEpisodeNumber(data.total);
+      if (!number) {
+        const numericTitle = String(
+          newEpisode.title || newEpisode.index_show || ""
+        ).match(/(\d{1,4})/);
+        number = validEpisodeNumber(numericTitle && numericTitle[1]);
+      }
+      if (!number) {
+        const description = String(newEpisode.desc || "");
+        const described = description.match(
+          /(?:全|共|更新至|第)\s*(\d{1,4})\s*[集话話]/
+        );
+        number = validEpisodeNumber(described && described[1]);
+      }
+      if (!number) {
+        return [];
+      }
+      const id = newEpisode.id;
+      return [
+        {
+          number,
+          url: id
+            ? `https://www.bilibili.com/bangumi/play/ep${id}`
+            : ""
+        }
+      ];
+    }
+    const entries = [];
+    const seen = new Set();
+    for (const episode of data.episodes) {
+      if (!episode || typeof episode !== "object") {
+        continue;
+      }
+      let number = Core.parseEpisodeNumber(
+        episode.show_title || episode.long_title || ""
+      );
+      if (number == null) {
+        number = Core.parseEpisodeNumber(episode.title || "");
+      }
+      if (number == null) {
+        const numericTitle = String(episode.title || "").match(
+          /^\s*(\d{1,4})\s*$/
+        );
+        number = numericTitle ? Number(numericTitle[1]) : null;
+      }
+      number = validEpisodeNumber(number);
+      if (!number || seen.has(number)) {
+        continue;
+      }
+      seen.add(number);
+      const id = episode.id ?? episode.ep_id;
+      const link = String(
+        episode.link || episode.share_url || ""
+      ).trim();
+      const url = /^https?:\/\//i.test(link)
+        ? link
+        : id
+          ? `https://www.bilibili.com/bangumi/play/ep${id}`
+          : "";
+      entries.push({ number, url });
+    }
+    return entries.sort((left, right) => left.number - right.number);
+  }
+
   function episodeLabelFromNumber(value) {
     const number = validEpisodeNumber(value);
     if (!number) {
@@ -469,6 +580,24 @@
 
   function extractLatestEpisode(value, options) {
     const settings = options || {};
+    const rawSource = String(value == null ? "" : value).slice(
+      0,
+      MAX_SOURCE_LENGTH
+    );
+    const bilibiliData = parseBilibiliSeasonData(rawSource);
+    const bilibiliEpisodes = bilibiliEpisodeEntries(bilibiliData);
+    if (bilibiliEpisodes.length) {
+      const latest = bilibiliEpisodes[bilibiliEpisodes.length - 1];
+      return {
+        candidateCount: bilibiliEpisodes.length,
+        confidence: 140,
+        label: episodeLabelFromNumber(latest.number),
+        number: latest.number,
+        seasonId: String(bilibiliData.season_id || ""),
+        source: "season",
+        url: latest.url
+      };
+    }
     const source = normalizeSource(value);
     if (!source) {
       return null;
@@ -512,8 +641,31 @@
     };
   }
 
+  function findEpisodeUrl(value, options) {
+    const settings = options || {};
+    const rawSource = String(value == null ? "" : value).slice(
+      0,
+      MAX_SOURCE_LENGTH
+    );
+    const source = normalizeSource(value);
+    if (!rawSource && !source) {
+      return "";
+    }
+    const target = validEpisodeNumber(
+      settings.episodeNumber ?? settings.number
+    );
+    if (!target) {
+      return "";
+    }
+    const entries = bilibiliEpisodeEntries(
+      parseBilibiliSeasonData(rawSource || source)
+    );
+    return entries.find((entry) => entry.number === target)?.url || "";
+  }
+
   return Object.freeze({
     deriveEpisodeUrl,
-    extractLatestEpisode
+    extractLatestEpisode,
+    findEpisodeUrl
   });
 });

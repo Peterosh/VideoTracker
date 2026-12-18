@@ -192,3 +192,107 @@ test("returns null when a page has no episode information", () => {
 
   assert.equal(result, null);
 });
+
+test("uses Bilibili season episodes instead of recommendation counts", () => {
+  const episodes = Array.from({ length: 24 }, (_value, index) => ({
+    ep_id: 341309 + index,
+    id: 341309 + index,
+    link: `https://www.bilibili.com/bangumi/play/ep${341309 + index}`,
+    long_title: `标题${index + 1}`,
+    show_title: `第${index + 1}话 标题${index + 1}`,
+    title: String(index + 1)
+  }));
+  const html = `
+    <script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: {
+        pageProps: {
+          dehydratedState: {
+            queries: [
+              {
+                state: {
+                  data: {
+                    episodes,
+                    season_id: 34430,
+                    season_title: "咒术回战",
+                    seasons: [
+                      { season_id: 34430, season_title: "第一季" },
+                      { season_id: 45574, season_title: "第二季" }
+                    ],
+                    title: "咒术回战"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    })}</script>
+    <section>相关推荐 佐佐桑比 全102话</section>
+  `;
+
+  const result = EpisodeDiscovery.extractLatestEpisode(html, {
+    currentUrl: "https://www.bilibili.com/bangumi/play/ss34430"
+  });
+  assert.equal(result.number, 24);
+  assert.equal(result.label, "第 24 集");
+  assert.equal(result.source, "season");
+  assert.equal(
+    result.url,
+    "https://www.bilibili.com/bangumi/play/ep341332"
+  );
+  assert.equal(
+    EpisodeDiscovery.findEpisodeUrl(html, { episodeNumber: 2 }),
+    "https://www.bilibili.com/bangumi/play/ep341310"
+  );
+  assert.equal(
+    EpisodeDiscovery.findEpisodeUrl(html, { episodeNumber: 99 }),
+    ""
+  );
+});
+
+test("uses the Bilibili season total when episode links are not embedded", () => {
+  const html = `
+    <script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: {
+        pageProps: {
+          dehydratedState: {
+            queries: [
+              {
+                state: {
+                  data: {
+                    new_ep: {
+                      desc: "已完结, 全24话",
+                      id: 395180,
+                      title: "24"
+                    },
+                    season_id: 34430,
+                    season_title: "咒术回战",
+                    seasons: [
+                      { season_id: 34430, season_title: "第一季" },
+                      { season_id: 45574, season_title: "第二季" }
+                    ],
+                    title: "咒术回战",
+                    total: 24
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    })}</script>
+    <section>相关推荐 佐佐桑比 全102话</section>
+  `;
+
+  const result = EpisodeDiscovery.extractLatestEpisode(html, {
+    currentUrl: "https://www.bilibili.com/bangumi/play/ss34430"
+  });
+  assert.equal(result.number, 24);
+  assert.equal(result.label, "第 24 集");
+  assert.equal(result.seasonId, "34430");
+  assert.equal(result.source, "season");
+  assert.equal(
+    result.url,
+    "https://www.bilibili.com/bangumi/play/ep395180"
+  );
+});

@@ -9,6 +9,7 @@ A browser extension for Microsoft Edge and Google Chrome that records the curren
 ## Features
 
 - Automatically detects HTML5 videos, show titles, episode labels, and playback time, including players inside iframes.
+- Bilibili seasons are tracked separately by season ID, with the current episode number and that season's total episode count read from the page.
 - The extension popup includes Current Video and Tracked Shows tabs for starting or stopping tracking, searching saved shows, and syncing immediately.
 - Start or stop tracking the current episode with one click.
 - Reopening a saved show in a new tab or after restarting the browser automatically resumes tracking. A show explicitly stopped by the user is not resumed automatically.
@@ -19,8 +20,8 @@ A browser extension for Microsoft Edge and Google Chrome that records the curren
 - Treats an episode as complete after 80% of the video has played naturally, so ending credits can be skipped. Seeking directly to the end is not treated as natural completion.
 - Filters common ad overlays, short Tencent Video ads, source changes, and abnormal durations. Ad playback does not overwrite content progress.
 - The management page shows the playback position, total duration, progress, watch time, and completion status for every episode.
-- The Watch button on each card opens the next episode after the last watched episode when newer episodes are available, rather than skipping ahead to the latest episode; otherwise it opens the most recent unfinished episode and resumes three seconds before the saved position. If a site blocks automatic positioning, the page still opens normally.
-- Supports skipping the opening and ending: defaults are 120 seconds for both the opening and ending. Change global defaults in Settings or override them per show; set 0 to disable. Show details can estimate the ending skip from recent episode history.
+- The Watch button on each card opens the next episode after the last watched episode when newer episodes are available, rather than skipping ahead to the latest episode; otherwise it opens the most recent unfinished episode and resumes three seconds before the saved position. If the saved position is still inside the opening-skip window, the opening-skip countdown is triggered instead. If a site blocks automatic positioning, the page still opens normally.
+- Supports skipping the opening and ending: defaults are 120 seconds for both the opening and ending. Change global defaults in Settings or override them per show; set 0 to disable. Before each skip, a 5-second countdown with a Cancel button appears; cancelling leaves playback unchanged. Show details can estimate the ending skip from recent episode history.
 - Tracking List and Devices are separate management views. Language and network-information controls are available in the header.
 - Tracking List uses a card grid with Tracking List, Favorites, Completed, and Shelved categories. A completed show returns to Tracking List automatically when a new episode is detected.
 - Tracking List cards can be sorted by name, watch time, or updated time in ascending or descending order. Every card shows its last watched time and updated time, and a show with all of its episode records can be deleted directly from its card.
